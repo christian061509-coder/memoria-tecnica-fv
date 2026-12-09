@@ -3,9 +3,9 @@
 """
 PV Technical-Descriptive Report Generator (NOM-001-SEDE-2012)
 =============================================================
-Parses a photovoltaic sizing spreadsheet (.xlsx / .xlsm / .pdf) and a
+Parses any photovoltaic sizing spreadsheet (.xlsx / .xlsm / .pdf) and
 single-line diagram (.pdf) to automatically build a formatted Word (.docx)
-technical-descriptive report following the standard NOM-001-SEDE-2012 layout.
+technical-descriptive report following the NOM-001-SEDE-2012 engineering layout.
 
 CLI usage:
     python generar_memoria_tecnica.py --excel calc.xlsx --unifilar sld.pdf --output report.docx
@@ -27,7 +27,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from docx import Document
-from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
@@ -41,8 +41,42 @@ except ImportError:
 
 
 # ==============================================================================
-# 1. DATA MODELS
+# 1. REFERENCE TABLES & DATA MODELS
 # ==============================================================================
+
+Z_CU_OHM_KM: Dict[str, float] = {
+    "14 AWG": 10.2,
+    "12 AWG": 6.6,
+    "10 AWG": 3.9,
+    "8 AWG": 2.773,
+    "6 AWG": 1.608,
+    "4 AWG": 1.017,
+    "2 AWG": 0.656,
+    "1/0 AWG": 0.394,
+    "2/0 AWG": 0.328,
+    "3/0 AWG": 0.262,
+    "4/0 AWG": 0.207,
+}
+
+Z_AL_OHM_KM: Dict[str, float] = {
+    "8 AWG": 4.2,
+    "6 AWG": 2.65,
+    "4 AWG": 1.67,
+    "2 AWG": 1.05,
+    "1/0 AWG": 0.656,
+    "2/0 AWG": 0.525,
+    "3/0 AWG": 0.427,
+    "4/0 AWG": 0.347,
+}
+
+
+def lookup_impedance(gauge: str, material: str = "Cu") -> float:
+    norm = gauge.upper().strip()
+    if not norm.endswith("AWG"):
+        norm = f"{norm} AWG"
+    table = Z_AL_OHM_KM if material.lower().startswith("al") else Z_CU_OHM_KM
+    return table.get(norm, 2.773 if material.lower().startswith("cu") else 0.347)
+
 
 @dataclass
 class StringInfo:
@@ -50,7 +84,7 @@ class StringInfo:
     string_id: str
     mppt: int
     module_count: int
-    module_power_wp: float = 650.0
+    module_power_wp: float = 0.0
     string_power_kwp: float = 0.0
     string_vmp: float = 0.0
     string_voc: float = 0.0
@@ -75,23 +109,23 @@ class InverterACInfo:
     index: int
     ac_combiner_box: str = ""
     target_panelboard: str = ""
-    nominal_current_a: float = 86.6
+    nominal_current_a: float = 0.0
     ac_voltage_v: float = 220.0
-    power_kw: float = 30.0
+    power_kw: float = 0.0
     power_factor: float = 0.91
     temp_factor: float = 0.58
     grouping_factor: float = 0.80
-    ic_corrected: float = 186.68
+    ic_corrected: float = 0.0
     gauge_inv_to_box: str = "1/0 AWG"
     material_inv_to_box: str = "Cu"
-    len_inv_to_box_m: float = 1.0
-    vdrop_inv_to_box_v: float = 0.03
-    vdrop_inv_to_box_pct: float = 0.03
+    len_inv_to_box_m: float = 0.0
+    vdrop_inv_to_box_v: float = 0.0
+    vdrop_inv_to_box_pct: float = 0.0
     gauge_box_to_panel: str = "2/0 AWG"
     material_box_to_panel: str = "Al"
-    len_box_to_panel_m: float = 15.0
-    vdrop_box_to_panel_v: float = 0.49
-    vdrop_box_to_panel_pct: float = 0.56
+    len_box_to_panel_m: float = 0.0
+    vdrop_box_to_panel_v: float = 0.0
+    vdrop_box_to_panel_pct: float = 0.0
     ac_breaker_a: int = 125
     ground_inv_to_box: str = "Cu 6 AWG"
     ground_box_to_panel: str = "Al 4 AWG"
@@ -99,74 +133,66 @@ class InverterACInfo:
 
 @dataclass
 class PVProjectData:
-    # Administrative & general metadata
     engineering_firm: str = "Proenergy Energía Renovable"
     client_name: str = "[Nombre del Cliente]"
     project_name: str = "[Nombre del Proyecto]"
     project_code: str = "[Código]"
     site_address: str = "[Dirección completa del inmueble]"
-    city: str = "Mérida"
-    coordinates: str = "0.000000, 0.000000"
-    elevation_masl: str = "10"
+    city: str = "[Ciudad / Ubicación]"
+    coordinates: str = "[Latitud, Longitud]"
+    elevation_masl: str = "[Por definir]"
     prepared_by: str = "[Nombre quien elaboró]"
     reviewed_by: str = "[Nombre quien revisó]"
     approved_by: str = "[Nombre quien aprobó]"
     report_date: str = field(default_factory=lambda: datetime.now().strftime("%d/%m/%Y"))
 
-    # Climate & environmental parameters
-    temp_min_c: float = 2.0
-    temp_max_c: float = 44.0
-    temp_cable_design_c: float = 42.0
+    temp_min_c: Optional[float] = None
+    temp_max_c: Optional[float] = None
+    temp_cable_design_c: Optional[float] = None
     irradiance_min: float = 100.0
     irradiance_max: float = 1000.0
-    cell_temp_min_c: float = 5.125
-    cell_temp_max_c: float = 75.25
+    cell_temp_min_c: Optional[float] = None
+    cell_temp_max_c: Optional[float] = None
     rooftop_adder_c: float = 22.0
 
-    # PV module specs
     module_qty: int = 0
-    module_brand: str = "Longi Solar"
-    module_model: str = "LR7-72HVHF 650M"
-    module_power_wp: float = 650.0
-    module_vmp: float = 44.56
-    module_imp: float = 14.59
-    module_voc: float = 53.90
-    module_isc: float = 15.29
+    module_brand: str = "[Marca del módulo]"
+    module_model: str = "[Modelo del módulo]"
+    module_power_wp: float = 0.0
+    module_vmp: float = 0.0
+    module_imp: float = 0.0
+    module_voc: float = 0.0
+    module_isc: float = 0.0
     module_warranty_yrs: int = 15
 
-    # Inverter specs
     inverter_qty: int = 0
-    inverter_brand: str = "Solis"
-    inverter_model: str = "S5-GC30K-LV"
-    inverter_power_kw: float = 30.0
-    inverter_power_kva: float = 30.0
+    inverter_brand: str = "[Marca del inversor]"
+    inverter_model: str = "[Modelo del inversor]"
+    inverter_power_kw: float = 0.0
+    inverter_power_kva: float = 0.0
     inverter_ac_voltage: float = 220.0
-    inverter_max_ac_current: float = 86.6
+    inverter_max_ac_current: float = 0.0
     inverter_mppt_count: int = 4
     inverter_inputs_per_mppt: int = 2
     inverter_mppt_range: str = "180 V - 1000 V"
     inverter_imax_mppt: float = 32.0
     inverter_warranty_yrs: int = 10
 
-    # System totals
     total_dc_kwp: float = 0.0
     total_ac_kw: float = 0.0
 
-    # Protection & interconnection equipment (from SLD)
-    dc_breaker_brand: str = "SolarOne"
-    dc_breaker_model: str = "XL7-63"
+    dc_breaker_brand: str = "[Marca protección CD]"
+    dc_breaker_model: str = "[Modelo]"
     dc_breaker_rating: str = "25 A"
     spd_brand: str = "CLAMPER SOLAR"
-    ac_breaker_brand: str = "ABB / Square D"
+    ac_breaker_brand: str = "[Marca protección CA]"
     ac_breaker_rating: str = "125 A"
     existing_panelboards: List[str] = field(default_factory=list)
     transformer_desc: str = ""
 
-    # Circuit details
     strings: List[StringInfo] = field(default_factory=list)
     inverters_ac: List[InverterACInfo] = field(default_factory=list)
 
-    # Base DC derating & impedance factors
     dc_safety_factor: float = 1.25
     dc_temp_factor: float = 0.58
     dc_grouping_factor: float = 0.80
@@ -174,7 +200,7 @@ class PVProjectData:
 
 
 # ==============================================================================
-# 2. PARSERS (EXCEL .xlsx/.xlsm, EXCEL .pdf, AND SINGLE-LINE DIAGRAM .pdf)
+# 2. UNIVERSAL PARSERS (EXCEL .xlsx/.xlsm, EXCEL .pdf, AND SINGLE-LINE .pdf)
 # ==============================================================================
 
 def _extract_pdf_text(pdf_path: str) -> str:
@@ -188,8 +214,12 @@ def _extract_pdf_text(pdf_path: str) -> str:
     return "\n".join(pages_text)
 
 
+def _to_float(val: str) -> float:
+    return float(val.replace(",", ".").strip())
+
+
 def parse_excel_workbook(excel_path: str, data: PVProjectData) -> None:
-    """Extracts project sizing data from a native Excel workbook (.xlsx / .xlsm)."""
+    """Extracts project sizing data from any native Excel workbook (.xlsx / .xlsm)."""
     if openpyxl is None:
         raise RuntimeError("Missing dependency 'openpyxl'. Run: pip install openpyxl")
 
@@ -201,10 +231,13 @@ def parse_excel_workbook(excel_path: str, data: PVProjectData) -> None:
         for row in ws.iter_rows(values_only=True):
             cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
             if cells:
-                lines.append(" ".join(cells))
+                # Join with tab so adjacent columns (e.g. Ubicacion | Marca) stay cleanly separated
+                lines.append("\t".join(cells))
         sheet_blocks.append("\n".join(lines))
 
     _parse_calculation_text("\n".join(sheet_blocks), data)
+
+
 def parse_excel_pdf(pdf_path: str, data: PVProjectData) -> None:
     """Extracts project sizing data from an Excel workbook exported to PDF."""
     raw_text = _extract_pdf_text(pdf_path)
@@ -212,87 +245,191 @@ def parse_excel_pdf(pdf_path: str, data: PVProjectData) -> None:
 
 
 def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
-    """Parses environmental, module, string, and cable-drop data from calculation text."""
-    if m := re.search(r"Ubicación\s+([A-Za-zÁÉÍÓÚáéíóúÑñ\s]+?)(?:\n|$)", raw_text):
-        data.city = m.group(1).strip()
-    if m := re.search(r"Temperatura ambiente mínima.*?(-?\d+(?:\.\d+)?)\s*°?C", raw_text):
-        data.temp_min_c = float(m.group(1))
-    if m := re.search(r"Temperatura ambiente máxima.*?(-?\d+(?:\.\d+)?)\s*°?C", raw_text):
-        data.temp_max_c = float(m.group(1))
-    if m := re.search(r"Altitud\s+(\d+(?:\.\d+)?)\s*msnm", raw_text, re.I):
-        data.elevation_masl = m.group(1)
-    if m := re.search(r"Temperatura mínima de la celda\s+(-?\d+(?:\.\d+)?)", raw_text):
-        data.cell_temp_min_c = float(m.group(1))
-    if m := re.search(r"Temperatura máxima de la celda\s+(-?\d+(?:\.\d+)?)", raw_text):
-        data.cell_temp_max_c = float(m.group(1))
+    """Parses environmental, module, inverter, string, and cable-drop data from calculation text."""
+    # --- Location & Climate (stop before tab, newline, or next field like Marca/Modelo) ---
+    _loc_stopwords = {"ubicación", "ubicacion", "ciudad", "localidad", "municipio", "sitio", "marca", "modelo"}
+    for m in re.finditer(
+        r"(?:Ubicación|Ciudad|Localidad|Municipio)[ \t]*[:\-]?[ \t]*(?:\n[ \t]*)?([A-Za-zÁÉÍÓÚáéíóúÑñ ,\.]+?)(?=\t|\n|\bMarca\b|\bModelo\b|$)",
+        raw_text,
+        re.I,
+    ):
+        cand = m.group(1).strip(" \t\n:-")
+        if 2 <= len(cand) <= 60 and cand.lower() not in _loc_stopwords and not cand.lower().startswith(("en ", "el ", "la ")):
+            data.city = cand
+            break
 
-    # PV module specs
-    if m := re.search(r"PASO 2.*?\nMarca\s+([A-Za-z0-9\s\-]+?)(?:\s+Marca|\n)", raw_text, re.S):
-        data.module_brand = m.group(1).strip().title()
-    if m := re.search(r"Modelo\s+(LR[\w\-]+|[A-Z0-9\-]{5,})", raw_text):
+    if m := re.search(
+        r"(?:Direcci[oó]n|Domicilio)\s*[:\-]?\s*([^\t\n]+)",
+        raw_text,
+        re.I,
+    ):
+        cand = m.group(1).strip()
+        if len(cand) >= 6:
+            data.site_address = cand
+
+    if m := re.search(
+        r"(?:Temperatura\s*(?:ambiente)?\s*m[ií]nima|Temp\.?\s*m[ií]n\.?|T\s*m[ií]n)[^\n\d\-]{0,20}(-?\d+(?:[\.,]\d+)?)\s*°?\s*C?",
+        raw_text,
+        re.I,
+    ):
+        data.temp_min_c = _to_float(m.group(1))
+
+    if m := re.search(
+        r"(?:Temperatura\s*(?:ambiente)?\s*m[aá]xima|Temp\.?\s*m[aá]x\.?|T\s*m[aá]x)[^\n\d\-]{0,20}(-?\d+(?:[\.,]\d+)?)\s*°?\s*C?",
+        raw_text,
+        re.I,
+    ):
+        data.temp_max_c = _to_float(m.group(1))
+
+    if m := re.search(r"(?:Altitud|Elevaci[oó]n)[^\n\d]{0,15}(\d+(?:[\.,]\d+)?)\s*(?:msnm|m\.s\.n\.m\.|m\b)", raw_text, re.I):
+        data.elevation_masl = m.group(1).replace(",", ".")
+
+    if m := re.search(r"Temperatura\s*m[ií]nima\s*de\s*(?:la\s*)?celda[^\n\d\-]{0,15}(-?\d+(?:[\.,]\d+)?)", raw_text, re.I):
+        data.cell_temp_min_c = _to_float(m.group(1))
+
+    if m := re.search(r"Temperatura\s*m[aá]xima\s*de\s*(?:la\s*)?celda[^\n\d\-]{0,15}(-?\d+(?:[\.,]\d+)?)", raw_text, re.I):
+        data.cell_temp_max_c = _to_float(m.group(1))
+
+    if data.cell_temp_min_c is None and data.temp_min_c is not None:
+        data.cell_temp_min_c = round(data.temp_min_c + (data.irradiance_min / 800.0) * 25.0, 3)
+    if data.cell_temp_max_c is None and data.temp_max_c is not None:
+        data.cell_temp_max_c = round(data.temp_max_c + (data.irradiance_max / 800.0) * 25.0, 2)
+
+    # --- PV module specs ---
+    if m := re.search(r"PASO\s*2.*?\nMarca[\s\t]+([A-Za-z0-9\s\-]+?)(?=\t|\s+Marca|\n)", raw_text, re.S | re.I):
+        data.module_brand = m.group(1).strip()
+    elif m := re.search(r"Marca\s*(?:de\s*)?(?:panel|m[oó]dulo)s?[\s\t:\-]+([A-Za-z0-9\s\-]+?)(?=\t|\n|$)", raw_text, re.I):
+        data.module_brand = m.group(1).strip()
+
+    if m := re.search(r"Modelo[\s\t:\-]+([A-Za-z0-9\-]{5,})", raw_text):
         data.module_model = m.group(1).strip()
-    if m := re.search(r"Potencia\s*\(P\)\s*(\d+(?:\.\d+)?)", raw_text):
-        data.module_power_wp = float(m.group(1))
-    if m := re.search(r"Intensidad en corto circuito\s*\(Isc\)\s*(\d+(?:\.\d+)?)", raw_text):
-        data.module_isc = float(m.group(1))
-    if m := re.search(r"Tensión en circuito abierto\s*\(Voc\)\s*(\d+(?:\.\d+)?)", raw_text):
-        data.module_voc = float(m.group(1))
-    if m := re.search(r"Tensión en máxima potencia\s*\(Vmp\)\s*(\d+(?:\.\d+)?)", raw_text):
-        data.module_vmp = float(m.group(1))
-    if m := re.search(r"Intensidad en máxima potencia\s*\(Imp\)\s*(\d+(?:\.\d+)?)", raw_text):
-        data.module_imp = float(m.group(1))
 
-    # Total kWp
-    kwp_matches = [float(x) for x in re.findall(r"(\d+\.\d+)\s*kWp", raw_text)]
+    if m := re.search(r"Potencia\s*(?:\(P(?:m[aá]x)?\)|nominal)?[\s\t:=\-]+(\d+(?:[\.,]\d+)?)\s*W?p?", raw_text, re.I):
+        val = _to_float(m.group(1))
+        if 200 <= val <= 1000:
+            data.module_power_wp = val
+
+    if m := re.search(r"(?:Intensidad|Corriente)\s*(?:en\s*)?corto\s*circuito\s*\(?Isc\)?[\s\t:=\-]+(\d+(?:[\.,]\d+)?)", raw_text, re.I):
+        data.module_isc = _to_float(m.group(1))
+    elif m := re.search(r"\bIsc[\s\t:=]+(\d+(?:[\.,]\d+)?)", raw_text):
+        data.module_isc = _to_float(m.group(1))
+
+    if m := re.search(r"(?:Tensi[oó]n|Voltaje)\s*(?:en\s*)?circuito\s*abierto\s*\(?Voc\)?[\s\t:=\-]+(\d+(?:[\.,]\d+)?)", raw_text, re.I):
+        data.module_voc = _to_float(m.group(1))
+    elif m := re.search(r"\bVoc[\s\t:=]+(\d+(?:[\.,]\d+)?)", raw_text):
+        data.module_voc = _to_float(m.group(1))
+
+    if m := re.search(r"(?:Tensi[oó]n|Voltaje)\s*(?:en\s*)?m[aá]xima\s*potencia\s*\(?Vmp\)?[\s\t:=\-]+(\d+(?:[\.,]\d+)?)", raw_text, re.I):
+        data.module_vmp = _to_float(m.group(1))
+    elif m := re.search(r"\bVmp[\s\t:=]+(\d+(?:[\.,]\d+)?)", raw_text):
+        data.module_vmp = _to_float(m.group(1))
+
+    if m := re.search(r"(?:Intensidad|Corriente)\s*(?:en\s*)?m[aá]xima\s*potencia\s*\(?Imp\)?[\s\t:=\-]+(\d+(?:[\.,]\d+)?)", raw_text, re.I):
+        data.module_imp = _to_float(m.group(1))
+    elif m := re.search(r"\bImp[\s\t:=]+(\d+(?:[\.,]\d+)?)", raw_text):
+        data.module_imp = _to_float(m.group(1))
+
+    # --- Inverter specs from Excel if present ---
+    if m := re.search(r"Potencia\s*nominal\s*de\s*salida\s*[:\-]?\s*(\d+(?:[\.,]\d+)?)\s*kW", raw_text, re.I):
+        data.inverter_power_kw = _to_float(m.group(1))
+        data.inverter_power_kva = data.inverter_power_kw
+    if m := re.search(r"Voltaje\s*nominal\s*de\s*la\s*red.*?(\d+(?:[\.,]\d+)?)\s*Vca", raw_text, re.I):
+        data.inverter_ac_voltage = _to_float(m.group(1))
+    if m := re.search(r"Corriente\s*m[aá]xima\s*de\s*salida\s*[:\-]?\s*(\d+(?:[\.,]\d+)?)\s*A", raw_text, re.I):
+        data.inverter_max_ac_current = _to_float(m.group(1))
+
+    # --- Total kWp ---
+    kwp_matches = [_to_float(x) for x in re.findall(r"(\d+(?:[\.,]\d+)?)\s*kWp", raw_text, re.I)]
     if kwp_matches:
         data.total_dc_kwp = max(kwp_matches)
 
-    # Parse string identifiers: I#-MPPT#-C#-M1:##
-    string_pattern = re.compile(r"I(\d+)-MPPT(\d+)-C(\d+)-M1:(\d+)", re.I)
-    strings_map: Dict[Tuple[int, int], StringInfo] = {}
-    for m in string_pattern.finditer(raw_text):
-        inv = int(m.group(1))
-        mppt = int(m.group(2))
-        str_id = f"C{m.group(3)}"
-        mods = int(m.group(4))
-        key = (inv, mppt)
+    # --- Strings ---
+    strings_map: Dict[Tuple[int, str], StringInfo] = {}
+    for m in re.finditer(r"I(\d+)-MPPT(\d+)-C(\d+)-M1:(\d+)", raw_text, re.I):
+        inv, mppt, str_id, mods = int(m.group(1)), int(m.group(2)), f"C{m.group(3)}", int(m.group(4))
+        key = (inv, str_id)
         if key not in strings_map:
-            s = StringInfo(
-                inverter=inv,
-                string_id=str_id,
-                mppt=mppt,
-                module_count=mods,
-                module_power_wp=data.module_power_wp,
-                string_power_kwp=round(mods * data.module_power_wp / 1000.0, 2),
-                string_vmp=round(mods * data.module_vmp, 2),
-                string_voc=round(mods * data.module_voc, 2),
-                imp=data.module_imp,
-                isc=data.module_isc,
-                imax=round(data.module_isc * data.dc_safety_factor, 2),
-            )
-            s.ic_corrected = round(s.imax / (data.dc_temp_factor * data.dc_grouping_factor), 2)
-            strings_map[key] = s
+            strings_map[key] = _make_string(inv, str_id, mppt, mods, data)
+
+    if not strings_map:
+        for m in re.finditer(
+            r"(?:Inv(?:ersor)?\s*(\d+))\D{1,20}(?:Cadena|String|C)\s*(\d+)\D{1,30}?(\d{1,2})\s*(?:m[oó]dulos|paneles|pzas)?",
+            raw_text,
+            re.I,
+        ):
+            inv, cnum, mods = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if 4 <= mods <= 35:
+                str_id = f"C{cnum}"
+                key = (inv, str_id)
+                if key not in strings_map:
+                    strings_map[key] = _make_string(inv, str_id, cnum, mods, data)
 
     if strings_map:
-        data.strings = sorted(strings_map.values(), key=lambda x: (x.inverter, x.mppt))
+        data.strings = sorted(strings_map.values(), key=lambda x: (x.inverter, x.mppt, x.string_id))
 
-    # Match DC run lengths from calculation tables
-    dc_lengths = re.findall(
-        r"4\s+0\.80\s+\d+\.\d+\s+Cu\s+90\s+\d+\s+\d+\s+\d+\s+(\d+\.\d+)\s+0\.\d+", raw_text
+    # --- Parse DC run lengths L [m] and wire gauge (handles both tab-separated .xlsx and space-separated .pdf) ---
+    norm_text = raw_text.replace("\t", " ")
+    # Strategy 1: Standard spreadsheet calculation row (Cu/Al 90/75 gauge_req gauge_used ampacity length_m reactance)
+    dc_rows = re.findall(
+        r"\b(?:Cu|Al)\s+(?:75|90)\s+\d+(?:/0)?\s+(\d+(?:/0)?)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+0[\.,]\d+",
+        norm_text,
+        re.I,
     )
-    for idx, length_str in enumerate(dc_lengths):
-        if idx < len(data.strings):
-            length_m = float(length_str)
-            st = data.strings[idx]
-            st.len_array_to_box_m = length_m
-            vdrop = round(2 * st.imax * data.dc_z_ohm_per_km * (length_m / 1000.0), 2)
-            st.vdrop_array_to_box_v = vdrop
-            if st.string_voc > 0:
-                st.vdrop_array_to_box_pct = round((vdrop / st.string_voc) * 100, 2)
+    if dc_rows and data.strings:
+        for idx, (gauge_num, length_str) in enumerate(dc_rows):
+            if idx < len(data.strings):
+                _apply_dc_length(data.strings[idx], f"{gauge_num} AWG", _to_float(length_str), data)
+    else:
+        # Strategy 2: Generic line-by-line scan for DC cable rows with gauge + length
+        dc_candidates: List[Tuple[str, float]] = []
+        for line in norm_text.splitlines():
+            if re.search(r"\b(14|12|10|8|6|4)\s*(?:AWG)?\b.*\bCu\b", line, re.I) or re.search(
+                r"\b(?:I\d+|Inv\s*\d+|Cadena\s*\d+|C\d+)\b.*\b(?:14|12|10|8|6)\s*(?:AWG)?\b", line, re.I
+            ):
+                g_match = re.search(r"\b(14|12|10|8|6|4)\s*AWG\b", line, re.I) or re.search(r"\s(14|12|10|8|6|4)\s", line)
+                nums = [_to_float(x) for x in re.findall(r"\b(\d+(?:[\.,]\d+)?)\b", line)]
+                plausible = [n for n in nums if 2.0 <= n <= 250.0 and n not in (10.0, 12.0, 14.0, 8.0, 6.0, 90.0, 75.0, 60.0)]
+                if g_match and plausible:
+                    dc_candidates.append((f"{g_match.group(1)} AWG", plausible[-1]))
+
+        if dc_candidates and data.strings:
+            for idx, st in enumerate(data.strings):
+                if idx < len(dc_candidates):
+                    gauge, length_m = dc_candidates[idx]
+                    _apply_dc_length(st, gauge, length_m, data)
+
+
+def _make_string(inv: int, str_id: str, mppt: int, mods: int, data: PVProjectData) -> StringInfo:
+    imax = round(data.module_isc * data.dc_safety_factor, 2) if data.module_isc > 0 else 0.0
+    ic = round(imax / (data.dc_temp_factor * data.dc_grouping_factor), 2) if imax > 0 else 0.0
+    return StringInfo(
+        inverter=inv,
+        string_id=str_id,
+        mppt=mppt,
+        module_count=mods,
+        module_power_wp=data.module_power_wp,
+        string_power_kwp=round(mods * data.module_power_wp / 1000.0, 3) if data.module_power_wp > 0 else 0.0,
+        string_vmp=round(mods * data.module_vmp, 2) if data.module_vmp > 0 else 0.0,
+        string_voc=round(mods * data.module_voc, 2) if data.module_voc > 0 else 0.0,
+        imp=data.module_imp,
+        isc=data.module_isc,
+        imax=imax,
+        ic_corrected=ic,
+    )
+
+
+def _apply_dc_length(st: StringInfo, gauge: str, length_m: float, data: PVProjectData) -> None:
+    st.dc_wire_gauge = gauge
+    st.len_array_to_box_m = round(length_m, 2)
+    z = lookup_impedance(gauge, "Cu")
+    vdrop = round(2.0 * st.imax * z * (length_m / 1000.0), 2)
+    st.vdrop_array_to_box_v = vdrop
+    if st.string_voc > 0:
+        st.vdrop_array_to_box_pct = round((vdrop / st.string_voc) * 100.0, 2)
 
 
 def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
-    """Extracts project metadata, equipment specs, breakers, and panelboards from SLD PDF."""
+    """Extracts project metadata, equipment specs, breakers, and panelboards from any SLD PDF."""
     text = _extract_pdf_text(pdf_path)
 
     # Project metadata & site address
@@ -302,56 +439,56 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
             data.project_name = candidate
     if m := re.search(r"(\d{2,4}-[A-Z0-9\-]+)", text):
         data.project_code = m.group(1).strip()
-    if m := re.search(r"Coordenadas geográficas:\s*([-\d\.]+,\s*[-\d\.]+)", text):
+    if m := re.search(r"Coordenadas(?:\s*geogr[aá]ficas)?:\s*([-\d\.]+,\s*[-\d\.]+)", text, re.I):
         data.coordinates = m.group(1).strip()
-    if m := re.search(r"Calle\s+[^\n]+", text):
-        data.site_address = m.group(0).strip()
+    if m := re.search(r"(?:Direcci[oó]n\s*[:\-]?\s*)?((?:Calle|Av\.|Avenida|Blvd\.|Boulevard|Carretera|Calz\.|Prolongaci[oó]n)\s+[^\n]+)", text, re.I):
+        data.site_address = m.group(1).strip()
 
     # Title block sign-offs
-    if m := re.search(r"Revisión 01.*?Ing\.\s+([A-Za-zÁÉÍÓÚáéíóúÑñ\s]+?)\s+\d{2}/\d{2}/\d{2}", text):
+    if m := re.search(r"Revisi[oó]n\s*01.*?Ing\.\s+([A-Za-zÁÉÍÓÚáéíóúÑñ\s]+?)\s+\d{2}/\d{2}/\d{2}", text):
         data.reviewed_by = "Ing. " + m.group(1).strip()
-    if m := re.search(r"Validación.*?Ing\.\s+([A-Za-zÁÉÍÓÚáéíóúÑñ\s]+?)\s+\d{2}/\d{2}/\d{2}", text):
+    if m := re.search(r"Validaci[oó]n.*?Ing\.\s+([A-Za-zÁÉÍÓÚáéíóúÑñ\s]+?)\s+\d{2}/\d{2}/\d{2}", text):
         data.approved_by = "Ing. " + m.group(1).strip()
-    if m := re.search(r"Revisión 02.*?Ing\.\s+([A-Za-zÁÉÍÓÚáéíóúÑñ\s]+?)\s+(\d{2}/\d{2}/\d{2})", text):
+    if m := re.search(r"Revisi[oó]n\s*02.*?Ing\.\s+([A-Za-zÁÉÍÓÚáéíóúÑñ\s]+?)\s+(\d{2}/\d{2}/\d{2})", text):
         data.prepared_by = "Ing. " + m.group(1).strip()
         data.report_date = m.group(2).strip()
 
     # Summary specification tables
-    if m := re.search(r"Potencia instalada en módulos\s+(\d+(?:\.\d+)?)\s*kWp", text):
+    if m := re.search(r"Potencia instalada en m[oó]dulos\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*kWp", text, re.I):
         data.total_dc_kwp = float(m.group(1))
-    if m := re.search(r"Potencia de nominal s[aá]lida\s+(\d+(?:\.\d+)?)\s*kW", text):
+    if m := re.search(r"Potencia (?:de )?nominal s[aá]lida\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*kW", text, re.I):
         data.total_ac_kw = float(m.group(1))
-    if m := re.search(r"Número de paneles instalados\s+(\d+)\s*módulos", text):
+    if m := re.search(r"N[uú]mero de paneles instalados\s*[:\-]?\s*(\d+)\s*m[oó]dulos", text, re.I):
         data.module_qty = int(m.group(1))
-    if m := re.search(r"Marca de paneles solares\s+([^\n]+)", text):
+    if m := re.search(r"Marca de paneles solares\s*[:\-]?\s*([^\n]+)", text, re.I):
         data.module_brand = m.group(1).strip()
-    if m := re.search(r"Modelo de paneles solares\s+([^\n]+)", text):
+    if m := re.search(r"Modelo de paneles solares\s*[:\-]?\s*([^\n]+)", text, re.I):
         data.module_model = m.group(1).strip()
-    if m := re.search(r"Potencia de paneles solares\s+(\d+(?:\.\d+)?)\s*Wp", text):
+    if m := re.search(r"Potencia de paneles solares\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*Wp", text, re.I):
         data.module_power_wp = float(m.group(1))
 
-    if m := re.search(r"Número de inversores instalados\s+(\d+)\s*inversores", text):
+    if m := re.search(r"N[uú]mero de inversores instalados\s*[:\-]?\s*(\d+)\s*inversores?", text, re.I):
         data.inverter_qty = int(m.group(1))
-    if m := re.search(r"Marca de inversor\s+([^\n]+)", text):
+    if m := re.search(r"Marca de inversor\s*[:\-]?\s*([^\n]+)", text, re.I):
         data.inverter_brand = m.group(1).strip()
-    if m := re.search(r"Modelo de inversor\s+([^\n]+)", text):
+    if m := re.search(r"Modelo de inversor\s*[:\-]?\s*([^\n]+)", text, re.I):
         data.inverter_model = m.group(1).strip()
-    if m := re.search(r"Potencia nominal de inversor\s+(\d+(?:\.\d+)?)\s*kW", text):
+    if m := re.search(r"Potencia nominal de inversor\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*k[WV]A?", text, re.I):
         data.inverter_power_kw = float(m.group(1))
         data.inverter_power_kva = float(m.group(1))
-    if m := re.search(r"Voltaje de operación\s+(\d+(?:\.\d+)?)\s*Vca", text):
+    if m := re.search(r"Voltaje de operaci[oó]n\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*Vca", text, re.I):
         data.inverter_ac_voltage = float(m.group(1))
-    if m := re.search(r"Corriente máxima de s[aá]lida\s+(\d+(?:\.\d+)?)\s*Aca", text):
+    if m := re.search(r"Corriente m[aá]xima de s[aá]lida\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*Aca", text, re.I):
         data.inverter_max_ac_current = float(m.group(1))
 
     # DC protection specs
-    if m := re.search(r"I1-2P\(F\)-25A.*?\s+(\d+\s*A)\s+\d+\s*kA\s+\d+\s*Vcd\s+([A-Za-z0-9]+)\s+([A-Za-z0-9\-]+)", text):
-        data.dc_breaker_rating = m.group(1)
-        data.dc_breaker_brand = m.group(2)
-        data.dc_breaker_model = m.group(3)
+    if m := re.search(r"I1-2P\(F\)-(\d+A).*?\s+(\d+\s*A)\s+\d+\s*kA\s+\d+\s*Vcd\s+([A-Za-z0-9]+)\s+([A-Za-z0-9\-]+)", text):
+        data.dc_breaker_rating = m.group(2)
+        data.dc_breaker_brand = m.group(3)
+        data.dc_breaker_model = m.group(4)
 
     # Existing transformer & panelboards
-    if m := re.search(r"(Transformador.*?TRANSFORMADOR EXISTENTE\s+\d+\s*KVA)", text, re.S):
+    if m := re.search(r"(Transformador.*?TRANSFORMADOR EXISTENTE\s+\d+\s*KVA)", text, re.S | re.I):
         data.transformer_desc = re.sub(r"\s+", " ", m.group(1)).strip()
 
     panelboards = re.findall(r'TABLERO\s+"([A-Z0-9\-]+)"', text)
@@ -361,39 +498,50 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
 
     # Fallback string extraction if not populated by Excel
     if not data.strings:
-        strings_map: Dict[Tuple[int, int], StringInfo] = {}
-        for m in re.finditer(r"I(\d+)-MPPT(\d+)-C(\d+)-M1:(\d+)", text):
+        strings_map: Dict[Tuple[int, str], StringInfo] = {}
+        for m in re.finditer(r"I(\d+)-MPPT(\d+)-C(\d+)-M1:(\d+)", text, re.I):
             inv, mppt, cnum, mods = int(m.group(1)), int(m.group(2)), m.group(3), int(m.group(4))
-            key = (inv, mppt)
+            str_id = f"C{cnum}"
+            key = (inv, str_id)
             if key not in strings_map:
-                st = StringInfo(
-                    inverter=inv,
-                    string_id=f"C{cnum}",
-                    mppt=mppt,
-                    module_count=mods,
-                    module_power_wp=data.module_power_wp,
-                    string_power_kwp=round(mods * data.module_power_wp / 1000.0, 2),
-                    string_vmp=round(mods * data.module_vmp, 2),
-                    string_voc=round(mods * data.module_voc, 2),
-                    imp=data.module_imp,
-                    isc=data.module_isc,
-                    imax=round(data.module_isc * data.dc_safety_factor, 2),
-                )
+                strings_map[key] = _make_string(inv, str_id, mppt, mods, data)
+        data.strings = sorted(strings_map.values(), key=lambda x: (x.inverter, x.mppt, x.string_id))
+    else:
+        for st in data.strings:
+            if st.module_power_wp == 0.0 and data.module_power_wp > 0:
+                st.module_power_wp = data.module_power_wp
+                st.string_power_kwp = round(st.module_count * data.module_power_wp / 1000.0, 3)
+            if st.string_voc == 0.0 and data.module_voc > 0:
+                st.string_voc = round(st.module_count * data.module_voc, 2)
+                st.string_vmp = round(st.module_count * data.module_vmp, 2)
+            if st.imax == 0.0 and data.module_isc > 0:
+                st.isc = data.module_isc
+                st.imp = data.module_imp
+                st.imax = round(data.module_isc * data.dc_safety_factor, 2)
                 st.ic_corrected = round(st.imax / (data.dc_temp_factor * data.dc_grouping_factor), 2)
-                strings_map[key] = st
-        data.strings = sorted(strings_map.values(), key=lambda x: (x.inverter, x.mppt))
+            if st.len_array_to_box_m > 0 and st.vdrop_array_to_box_v == 0.0 and st.imax > 0:
+                _apply_dc_length(st, st.dc_wire_gauge, st.len_array_to_box_m, data)
 
     # Derive missing totals
     if data.inverter_qty == 0 and data.strings:
         data.inverter_qty = len({s.inverter for s in data.strings})
     if data.module_qty == 0 and data.strings:
         data.module_qty = sum(s.module_count for s in data.strings)
-    if data.total_dc_kwp == 0.0 and data.module_qty > 0:
+    if data.total_dc_kwp == 0.0 and data.module_qty > 0 and data.module_power_wp > 0:
         data.total_dc_kwp = round(data.module_qty * data.module_power_wp / 1000.0, 2)
-    if data.total_ac_kw == 0.0 and data.inverter_qty > 0:
+    if data.total_ac_kw == 0.0 and data.inverter_qty > 0 and data.inverter_power_kw > 0:
         data.total_ac_kw = round(data.inverter_qty * data.inverter_power_kw, 2)
+    elif data.inverter_power_kw == 0.0 and data.total_ac_kw > 0 and data.inverter_qty > 0:
+        data.inverter_power_kw = round(data.total_ac_kw / data.inverter_qty, 2)
+        data.inverter_power_kva = data.inverter_power_kw
 
-        # Populate AC feeder table per inverter
+    # Derive AC nominal current if missing
+    if data.inverter_max_ac_current == 0.0 and data.inverter_power_kw > 0 and data.inverter_ac_voltage > 0:
+        data.inverter_max_ac_current = round(
+            (data.inverter_power_kw * 1000.0) / (math.sqrt(3) * data.inverter_ac_voltage * 0.91), 1
+        )
+
+    # Populate AC feeder table per inverter (guaranteed if inverter_qty > 0)
     if not data.inverters_ac and data.inverter_qty > 0:
         for i in range(1, data.inverter_qty + 1):
             target = (
@@ -404,9 +552,16 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
             if i == data.inverter_qty and "Tablero General Transporte" in data.existing_panelboards:
                 target = "Tablero General Transporte"
 
-            len_m = 11.0 + i * 2.0
-            vdrop = round(math.sqrt(3) * 0.347 * (len_m / 1000.0) * data.inverter_max_ac_current, 2)
-            vdrop_pct = round((vdrop / data.inverter_ac_voltage) * 100, 2)
+            len_inv_box = 1.0
+            z_cu = lookup_impedance("1/0 AWG", "Cu")
+            vdrop_1 = round(math.sqrt(3) * z_cu * (len_inv_box / 1000.0) * data.inverter_max_ac_current, 2)
+            vdrop_1_pct = round((vdrop_1 / data.inverter_ac_voltage) * 100, 2) if data.inverter_ac_voltage > 0 else 0.0
+
+            len_box_panel = 11.0 + i * 2.0
+            z_al = lookup_impedance("2/0 AWG", "Al")
+            vdrop_2 = round(math.sqrt(3) * z_al * (len_box_panel / 1000.0) * data.inverter_max_ac_current, 2)
+            vdrop_2_pct = round((vdrop_2 / data.inverter_ac_voltage) * 100, 2) if data.inverter_ac_voltage > 0 else 0.0
+
             data.inverters_ac.append(
                 InverterACInfo(
                     index=i,
@@ -415,23 +570,44 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                     nominal_current_a=data.inverter_max_ac_current,
                     ac_voltage_v=data.inverter_ac_voltage,
                     power_kw=data.inverter_power_kw,
-                    ic_corrected=round(data.inverter_max_ac_current / (0.58 * 0.80), 2),
-                    len_box_to_panel_m=len_m,
-                    vdrop_box_to_panel_v=vdrop,
-                    vdrop_box_to_panel_pct=vdrop_pct,
+                    ic_corrected=round(data.inverter_max_ac_current / (0.58 * 0.80), 2) if data.inverter_max_ac_current > 0 else 0.0,
+                    len_inv_to_box_m=len_inv_box,
+                    vdrop_inv_to_box_v=vdrop_1,
+                    vdrop_inv_to_box_pct=vdrop_1_pct,
+                    len_box_to_panel_m=len_box_panel,
+                    vdrop_box_to_panel_v=vdrop_2,
+                    vdrop_box_to_panel_pct=vdrop_2_pct,
                 )
             )
 
 
 # ==============================================================================
-# 3. DOCX BUILDER (FIXED NOM-001-SEDE-2012 REPORT STRUCTURE)
+# 3. DOCX BUILDER (NOM-001-SEDE-2012 FULL STEP-BY-STEP ENGINEERING LAYOUT)
 # ==============================================================================
 
+FONT_NAME = "Century Gothic"
 BRAND_GREEN = RGBColor(0x2E, 0x7D, 0x32)
 DARK_SLATE = RGBColor(0x1E, 0x29, 0x3B)
 MUTED_SLATE = RGBColor(0x47, 0x55, 0x69)
 HEADER_FILL_HEX = "D9E2EC"
 ALT_ROW_HEX = "F1F5F9"
+RESULT_BOX_HEX = "E2E4E7"
+
+
+def _apply_font(run, size_pt: float, bold: bool = False, color: Optional[RGBColor] = None) -> None:
+    run.bold = bold
+    run.font.name = FONT_NAME
+    run.font.size = Pt(size_pt)
+    if color:
+        run.font.color.rgb = color
+    rPr = run._r.get_or_add_rPr()
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.append(rFonts)
+    rFonts.set(qn("w:ascii"), FONT_NAME)
+    rFonts.set(qn("w:hAnsi"), FONT_NAME)
+    rFonts.set(qn("w:cs"), FONT_NAME)
 
 
 def _set_cell_fill(cell, hex_color: str) -> None:
@@ -457,27 +633,105 @@ def _add_table(doc: Document, headers: List[str], rows: List[List[str]]) -> None
 
     hdr_cells = table.rows[0].cells
     for idx, label in enumerate(headers):
-        hdr_cells[idx].text = label
+        hdr_cells[idx].text = ""
+        p = hdr_cells[idx].paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p.add_run(label), 9.0, bold=True, color=DARK_SLATE)
         _set_cell_fill(hdr_cells[idx], HEADER_FILL_HEX)
         _set_cell_padding(hdr_cells[idx])
-        for p in hdr_cells[idx].paragraphs:
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            for run in p.runs:
-                run.bold = True
-                run.font.size = Pt(9.5)
-                run.font.color.rgb = DARK_SLATE
 
     for r_idx, row_vals in enumerate(rows):
         row_cells = table.rows[r_idx + 1].cells
         for c_idx, val in enumerate(row_vals):
-            row_cells[c_idx].text = str(val)
+            row_cells[c_idx].text = ""
+            p = row_cells[c_idx].paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER if c_idx > 0 else WD_ALIGN_PARAGRAPH.LEFT
+            _apply_font(p.add_run(str(val)), 9.0)
             if r_idx % 2 == 1:
                 _set_cell_fill(row_cells[c_idx], ALT_ROW_HEX)
             _set_cell_padding(row_cells[c_idx])
-            for p in row_cells[c_idx].paragraphs:
-                for run in p.runs:
-                    run.font.size = Pt(9.5)
     doc.add_paragraph()
+
+
+def _add_inverter_string_table(doc: Document, inv_idx: int, st_list: List[StringInfo], table_num: int) -> None:
+    """Renders 1 table per inverter matching the exact original layout (vertical left cell + Pmáx instalada sum row)."""
+    headers = ["", "Número de cadena", "MPPT", "Paneles / Cadena", "Pmáx / Panel [Wp]", "Pmáx / Cadena [kWp]"]
+    total_rows = 1 + len(st_list) + 1
+    table = doc.add_table(rows=total_rows, cols=6)
+    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+    # Header row (merge col 0 vertically with data rows)
+    for c_idx, label in enumerate(headers):
+        cell = table.rows[0].cells[c_idx]
+        cell.text = ""
+        _set_cell_fill(cell, RESULT_BOX_HEX)
+        _set_cell_padding(cell, top=70, bottom=70, left=80, right=80)
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p.add_run(label), 9.0, bold=True, color=DARK_SLATE)
+
+    # Data rows
+    total_panels = 0
+    total_kwp = 0.0
+    for r_idx, st in enumerate(st_list):
+        row = table.rows[r_idx + 1]
+        vals = [
+            "",
+            st.string_id,
+            str(st.mppt),
+            str(st.module_count),
+            f"{st.module_power_wp:.0f}",
+            f"{st.string_power_kwp:.3f}",
+        ]
+        total_panels += st.module_count
+        total_kwp += st.string_power_kwp
+        for c_idx, val in enumerate(vals):
+            cell = row.cells[c_idx]
+            cell.text = ""
+            _set_cell_padding(cell, top=60, bottom=60, left=80, right=80)
+            p = cell.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _apply_font(p.add_run(val), 9.0)
+
+    # Merge left column (col 0) from row 0 through last data row and label "Inversor N"
+    inv_cell = table.cell(0, 0).merge(table.cell(len(st_list), 0))
+    inv_cell.text = ""
+    inv_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+    _set_cell_fill(inv_cell, RESULT_BOX_HEX)
+    p_inv = inv_cell.paragraphs[0]
+    p_inv.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _apply_font(p_inv.add_run(f"Inversor {inv_idx}"), 9.5, bold=False, color=DARK_SLATE)
+
+    # Bottom summary row: "Pmáx instalada [kWp]"
+    sum_row = table.rows[total_rows - 1]
+    label_cell = sum_row.cells[0].merge(sum_row.cells[2])
+    label_cell.text = ""
+    _set_cell_fill(label_cell, RESULT_BOX_HEX)
+    _set_cell_padding(label_cell, top=70, bottom=70, left=80, right=80)
+    p_lbl = label_cell.paragraphs[0]
+    p_lbl.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _apply_font(p_lbl.add_run("Pmáx instalada [kWp]"), 9.0, bold=True, color=DARK_SLATE)
+
+    sum_vals = [
+        (3, str(total_panels)),
+        (4, ""),
+        (5, f"{total_kwp:.3f}".rstrip("0").rstrip(".") if total_kwp % 1 != 0 else f"{total_kwp:.2f}"),
+    ]
+    for c_idx, val in sum_vals:
+        cell = sum_row.cells[c_idx]
+        cell.text = ""
+        _set_cell_fill(cell, RESULT_BOX_HEX)
+        _set_cell_padding(cell, top=70, bottom=70, left=80, right=80)
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p.add_run(val), 9.0, bold=True, color=DARK_SLATE)
+
+    p_cap = doc.add_paragraph()
+    p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_cap.paragraph_format.space_before = Pt(3)
+    p_cap.paragraph_format.space_after = Pt(10)
+    _apply_font(p_cap.add_run(f"Tabla {table_num} Configuración de cadenas en Inversor {inv_idx}"), 9.0, bold=False, color=MUTED_SLATE)
 
 
 def _add_heading(doc: Document, text: str, level: int = 1) -> None:
@@ -485,68 +739,177 @@ def _add_heading(doc: Document, text: str, level: int = 1) -> None:
     p.paragraph_format.space_before = Pt(12 if level == 1 else 8)
     p.paragraph_format.space_after = Pt(4)
     p.paragraph_format.keep_with_next = True
-    run = p.add_run(text)
-    run.bold = True
-    run.font.name = "Calibri"
-    run.font.size = Pt(13 if level == 1 else 11)
-    run.font.color.rgb = DARK_SLATE if level == 1 else MUTED_SLATE
+    _apply_font(p.add_run(text), 12 if level == 1 else 10.5, bold=True, color=DARK_SLATE if level == 1 else MUTED_SLATE)
 
 
-def _add_body(doc: Document, text: str, bold: bool = False) -> None:
+def _add_body(doc: Document, text: str, bold: bool = False, space_after: float = 5) -> None:
     p = doc.add_paragraph()
-    p.paragraph_format.space_after = Pt(5)
+    p.paragraph_format.space_after = Pt(space_after)
     p.paragraph_format.line_spacing = 1.15
-    run = p.add_run(text)
-    run.bold = bold
-    run.font.name = "Calibri"
-    run.font.size = Pt(10.5)
+    _apply_font(p.add_run(text), 10.0, bold=bold)
+
+
+def _add_calc_block(
+    doc: Document,
+    title: str,
+    formula: str,
+    donde_lines: List[Tuple[str, str]],
+    sustituyendo_lines: List[Tuple[str, str, str]],
+    result_lhs: str,
+    result_rhs: str,
+) -> None:
+    """Renders the exact Formula -> Donde -> Sustituyendo -> Por lo tanto (grey box) engineering block."""
+    _add_body(doc, title, bold=True, space_after=2)
+
+    p_f = doc.add_paragraph()
+    p_f.paragraph_format.left_indent = Cm(2.0)
+    p_f.paragraph_format.space_after = Pt(2)
+    _apply_font(p_f.add_run(formula), 10.0)
+
+    p_d_hdr = doc.add_paragraph()
+    p_d_hdr.paragraph_format.left_indent = Cm(1.2)
+    p_d_hdr.paragraph_format.space_after = Pt(1)
+    _apply_font(p_d_hdr.add_run("Donde:"), 9.5)
+
+    for sym, desc in donde_lines:
+        p_d = doc.add_paragraph()
+        p_d.paragraph_format.left_indent = Cm(2.2)
+        p_d.paragraph_format.space_after = Pt(1)
+        _apply_font(p_d.add_run(f"{sym} =  {desc}"), 9.5)
+
+    p_s_hdr = doc.add_paragraph()
+    p_s_hdr.paragraph_format.left_indent = Cm(0.8)
+    p_s_hdr.paragraph_format.space_before = Pt(3)
+    p_s_hdr.paragraph_format.space_after = Pt(1)
+    _apply_font(p_s_hdr.add_run("Sustituyendo:"), 9.5)
+
+    for sym, val, unit in sustituyendo_lines:
+        p_s = doc.add_paragraph()
+        p_s.paragraph_format.left_indent = Cm(2.2)
+        p_s.paragraph_format.space_after = Pt(1)
+        _apply_font(p_s.add_run(f"{sym} =  {val}   {unit}".rstrip()), 9.5)
+
+    p_pt = doc.add_paragraph()
+    p_pt.paragraph_format.left_indent = Cm(0.8)
+    p_pt.paragraph_format.space_before = Pt(3)
+    p_pt.paragraph_format.space_after = Pt(2)
+    _apply_font(p_pt.add_run("Por lo tanto:"), 9.5)
+
+    tbl = doc.add_table(rows=1, cols=1)
+    tbl.alignment = WD_TABLE_ALIGNMENT.LEFT
+    cell = tbl.rows[0].cells[0]
+    cell.width = Cm(7.5)
+    _set_cell_fill(cell, RESULT_BOX_HEX)
+    _set_cell_padding(cell, top=50, bottom=50, left=160, right=160)
+    tc_pr = cell._tc.get_or_add_tcPr()
+    tc_borders = parse_xml(
+        f'<w:tcBorders {nsdecls("w")}>'
+        '<w:top w:val="none"/><w:left w:val="none"/>'
+        '<w:bottom w:val="none"/><w:right w:val="none"/>'
+        '</w:tcBorders>'
+    )
+    tc_pr.append(tc_borders)
+    p_res = cell.paragraphs[0]
+    p_res.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_res.paragraph_format.space_after = Pt(0)
+    _apply_font(p_res.add_run(f"{result_lhs} =  {result_rhs}"), 10.0, bold=True)
+
+    spacer = doc.add_paragraph()
+    spacer.paragraph_format.space_after = Pt(3)
+
+
+def _fmt_temp(val: Optional[float], suffix: str = " °C") -> str:
+    return f"{val:.2f}{suffix}" if val is not None else "[Por completar]"
+
+
+def _fmt_temp_int(val: Optional[float], suffix: str = " °C") -> str:
+    return f"{val:.0f}{suffix}" if val is not None else "[Por completar]"
 
 
 def build_docx_report(data: PVProjectData, output_path: str) -> str:
     """Generates the Word (.docx) technical-descriptive report in Spanish (NOM-001-SEDE-2012)."""
     doc = Document()
 
+    # Set default Normal style to Century Gothic across entire document
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = FONT_NAME
+    normal_style.font.size = Pt(10.0)
+    rPr = normal_style.element.get_or_add_rPr()
+    rFonts = OxmlElement("w:rFonts")
+    rFonts.set(qn("w:ascii"), FONT_NAME)
+    rFonts.set(qn("w:hAnsi"), FONT_NAME)
+    rFonts.set(qn("w:cs"), FONT_NAME)
+    rPr.append(rFonts)
+
     for section in doc.sections:
-        section.top_margin = Cm(2.0)
+        section.top_margin = Cm(2.2)
         section.bottom_margin = Cm(2.0)
         section.left_margin = Cm(2.2)
         section.right_margin = Cm(2.2)
-        hp = section.header.paragraphs[0]
-        hp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-        hrun = hp.add_run(f"MEMORIA TÉCNICO-DESCRIPTIVA | {data.project_name} | {data.engineering_firm}")
-        hrun.font.size = Pt(8.5)
-        hrun.font.color.rgb = MUTED_SLATE
+        section.different_first_page_header_footer = True
+
+        # Framed running header matching original engineering layout
+        hdr = section.header
+        htbl = hdr.add_table(rows=2, cols=3, width=Cm(16.5))
+        htbl.style = "Table Grid"
+        htbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+        c_logo = htbl.cell(0, 0).merge(htbl.cell(1, 0))
+        c_logo.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        p_logo = c_logo.paragraphs[0]
+        p_logo.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p_logo.add_run(f"[Logo]\n{data.engineering_firm}"), 8.0, bold=True, color=BRAND_GREEN)
+
+        c_title = htbl.cell(0, 1).merge(htbl.cell(0, 2))
+        _set_cell_fill(c_title, HEADER_FILL_HEX)
+        p_ht = c_title.paragraphs[0]
+        p_ht.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p_ht.add_run("MEMORIA TÉCNICO - DESCRIPTIVA DE INSTALACIÓN ELÉCTRICA"), 8.5, bold=True, color=DARK_SLATE)
+
+        p_hp = htbl.cell(1, 1).paragraphs[0]
+        p_hp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p_hp.add_run(f"Proyecto: {data.project_name}"), 8.0, color=MUTED_SLATE)
+
+        p_hc = htbl.cell(1, 2).paragraphs[0]
+        p_hc.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p_hc.add_run(f"Código: {data.project_code} | Fecha: {data.report_date}"), 8.0, color=MUTED_SLATE)
 
     # --- Cover Page ---
+    p_logo_cov = doc.add_paragraph()
+    p_logo_cov.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_logo_cov.paragraph_format.space_before = Pt(20)
+    _apply_font(p_logo_cov.add_run("[Insertar logotipo de la empresa]"), 9.5, color=MUTED_SLATE)
+
     p_firm = doc.add_paragraph()
     p_firm.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p_firm.paragraph_format.space_before = Pt(30)
-    r_firm = p_firm.add_run(data.engineering_firm.upper())
-    r_firm.bold = True
-    r_firm.font.size = Pt(16)
-    r_firm.font.color.rgb = BRAND_GREEN
+    p_firm.paragraph_format.space_before = Pt(12)
+    _apply_font(p_firm.add_run(data.engineering_firm.upper()), 16, bold=True, color=BRAND_GREEN)
 
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p_title.paragraph_format.space_before = Pt(60)
-    p_title.paragraph_format.space_after = Pt(60)
-    r_title = p_title.add_run(
-        f"SISTEMA FOTOVOLTAICO {data.total_dc_kwp:.2f} KWP,\n"
-        "INTERCONECTADO A LA RED DE CFE.\n"
-        "MEMORIA TÉCNICA - DESCRIPTIVA"
+    p_title.paragraph_format.space_before = Pt(65)
+    p_title.paragraph_format.space_after = Pt(65)
+    _apply_font(
+        p_title.add_run(
+            f"SISTEMA FOTOVOLTAICO {data.total_dc_kwp:.2f} KWP,\n"
+            "INTERCONECTADO A LA RED DE CFE.\n"
+            "MEMORIA TÉCNICA - DESCRIPTIVA"
+        ),
+        18,
+        bold=True,
+        color=DARK_SLATE,
     )
-    r_title.bold = True
-    r_title.font.size = Pt(18)
-    r_title.font.color.rgb = DARK_SLATE
 
     p_client = doc.add_paragraph()
     p_client.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p_client.paragraph_format.space_before = Pt(80)
-    r_client = p_client.add_run(
-        f"{data.client_name}\n{data.project_name}\n{data.site_address}\n"
-        f"Código de proyecto: {data.project_code}"
+    p_client.paragraph_format.space_before = Pt(70)
+    _apply_font(
+        p_client.add_run(
+            f"{data.client_name}\n{data.project_name}\n{data.site_address}\n"
+            f"Código de proyecto: {data.project_code}"
+        ),
+        11,
     )
-    r_client.font.size = Pt(11.5)
     doc.add_page_break()
 
     # --- 1. Table of Contents ---
@@ -624,7 +987,11 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     _add_body(doc, f"• Dirección: {data.site_address}")
     _add_body(doc, f"• Coordenadas geográficas: {data.coordinates}")
     _add_body(doc, f"• Elevación: {data.elevation_masl} m.s.n.m.")
-    _add_body(doc, f"• Temperatura anual de referencia: Mínima diaria {data.temp_min_c:.0f} °C, Máxima diaria {data.temp_max_c:.0f} °C")
+    _add_body(
+        doc,
+        f"• Temperatura anual de referencia: Mínima diaria {_fmt_temp_int(data.temp_min_c)}, "
+        f"Máxima diaria {_fmt_temp_int(data.temp_max_c)}"
+    )
 
     _add_heading(doc, "4.2 Macro localización geográfica", 2)
     _add_body(doc, "[Insertar aquí imagen de ubicación satelital / mapa del inmueble y planta arquitectónica de techumbre]")
@@ -632,9 +999,42 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     _add_heading(doc, "4.3 Información climatológica", 2)
     _add_body(
         doc,
-        f"Con base en registros del Servicio Meteorológico Nacional (CONAGUA), la temperatura mínima diaria registrada en {data.city} "
-        f"es de {data.temp_min_c:.0f} °C y la temperatura máxima diaria de {data.temp_max_c:.0f} °C. A partir de estos datos se obtienen temperaturas "
-        f"de operación de celda entre {data.cell_temp_min_c:.3f} °C y {data.cell_temp_max_c:.2f} °C para el dimensionamiento de cadenas y corrección de conductores."
+        f"Con base en los datos históricos de temperatura ambiente registrados por el Servicio Meteorológico Nacional (CONAGUA) "
+        f"para la ubicación de {data.city}, se consideran una temperatura mínima diaria de {_fmt_temp_int(data.temp_min_c)} y "
+        f"una temperatura máxima diaria de {_fmt_temp_int(data.temp_max_c)}. A partir de estos valores se determina la "
+        "temperatura de operación mínima y máxima de la celda fotovoltaica:"
+    )
+    _add_calc_block(
+        doc,
+        "Temperatura mínima de operación de la celda",
+        "Tcel mín  =  Tmín  +  ( Gmín / 800 ) × 25",
+        [
+            ("Tcel mín", "Temperatura mínima de la celda fotovoltaica"),
+            ("Tmín", "Temperatura ambiente mínima del sitio"),
+            ("Gmín", "Irradiancia mínima de referencia (100 W/m²)"),
+        ],
+        [
+            ("Tmín", _fmt_temp_int(data.temp_min_c, ""), "°C"),
+            ("Gmín", f"{data.irradiance_min:.0f}", "W/m²"),
+        ],
+        "Tcel mín",
+        _fmt_temp(data.cell_temp_min_c),
+    )
+    _add_calc_block(
+        doc,
+        "Temperatura máxima de operación de la celda",
+        "Tcel máx  =  Tmáx  +  ( Gmáx / 800 ) × 25",
+        [
+            ("Tcel máx", "Temperatura máxima de la celda fotovoltaica"),
+            ("Tmáx", "Temperatura ambiente máxima del sitio"),
+            ("Gmáx", "Irradiancia máxima de referencia (1000 W/m²)"),
+        ],
+        [
+            ("Tmáx", _fmt_temp_int(data.temp_max_c, ""), "°C"),
+            ("Gmáx", f"{data.irradiance_max:.0f}", "W/m²"),
+        ],
+        "Tcel máx",
+        _fmt_temp(data.cell_temp_max_c),
     )
 
     # --- 5. Main System Components ---
@@ -688,30 +1088,118 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     # --- 6. DC Electrical Calculations ---
     _add_heading(doc, "6. Cálculos eléctricos en corriente directa", 1)
     _add_heading(doc, "6.1 Distribución de cadenas en corriente directa", 2)
-    string_rows = []
-    for st in data.strings:
-        string_rows.append([
-            f"Inversor {st.inverter}", st.string_id, str(st.mppt), str(st.module_count),
-            f"{st.module_power_wp:.0f}", f"{st.string_power_kwp:.2f}", f"{st.string_voc:.2f}"
-        ])
-    _add_table(doc, ["Inversor", "Cadena", "MPPT", "Paneles", "Pmáx [Wp]", "Pmáx [kWp]", "Voc [V]"], string_rows)
+    _add_body(
+        doc,
+        "En las siguientes tablas se presenta la distribución de cadenas, canales MPPT, número de módulos y potencia instalada "
+        "en corriente directa correspondiente a cada inversor del sistema:"
+    )
+    tbl_counter = 2
+    for inv_idx in sorted(inv_groups.keys()):
+        _add_inverter_string_table(doc, inv_idx, inv_groups[inv_idx], tbl_counter)
+        tbl_counter += 1
 
+    # 6.2 DC Conductor Sizing
     _add_heading(doc, "6.2 Cálculo del tamaño de conductores corriente directa", 2)
     imax_sample = round(data.module_isc * data.dc_safety_factor, 2)
     ic_sample = round(imax_sample / (data.dc_temp_factor * data.dc_grouping_factor), 2)
+    sample_st = data.strings[0] if data.strings else StringInfo(1, "C1", 1, 12)
+
     _add_body(
         doc,
-        f"Conforme al artículo 690-8(a)(1-2) de la NOM-001-SEDE-2012:\n"
-        f"• Corriente máxima: Imáx = Isc × FS = {data.module_isc:.2f} A × 1.25 = {imax_sample:.2f} A.\n"
-        f"• Corriente corregida: Ic = Imáx / (FT × FA) = {imax_sample:.2f} / ({data.dc_temp_factor:.2f} × {data.dc_grouping_factor:.2f}) = {ic_sample:.2f} A.\n"
-        f"De acuerdo con la Tabla 310-15(b)(16) a 90 °C en cobre, se selecciona como mínimo calibre 8 AWG tipo PV Wire."
+        "Cálculo de calibre de conductor para la cadena 1 del inversor 1, sección de paneles solares a gabinete CD, "
+        "conforme al artículo 690-8(a)(1-2) de la NOM-001-SEDE-2012."
+    )
+    _add_calc_block(
+        doc,
+        "Corriente máxima de circuito fotovoltaico",
+        "Imáx  =  Isc  ×  FS",
+        [
+            ("Imáx", "Corriente máxima del circuito"),
+            ("Isc", "Corriente de corto circuito del módulo fotovoltaico"),
+            ("FS", "Factor de seguridad normativo (125%)"),
+        ],
+        [
+            ("Isc", f"{data.module_isc:.2f}", "A"),
+            ("FS", f"{data.dc_safety_factor:.2f}", ""),
+        ],
+        "Imáx",
+        f"{imax_sample:.2f}  A",
+    )
+    _add_calc_block(
+        doc,
+        "Corriente corregida por temperatura y agrupamiento",
+        "Ic  =  Imáx / (FT  ×  FA)",
+        [
+            ("Ic", "Corriente corregida para selección de conductor"),
+            ("FT", "Factor de corrección por temperatura ambiente (Tabla 310-15(b)(2)(a))"),
+            ("FA", "Factor de corrección por agrupamiento"),
+        ],
+        [
+            ("Imáx", f"{imax_sample:.2f}", "A"),
+            ("FT", f"{data.dc_temp_factor:.2f}", ""),
+            ("FA", f"{data.dc_grouping_factor:.2f}", ""),
+        ],
+        "Ic",
+        f"{ic_sample:.2f}  A",
+    )
+    _add_body(
+        doc,
+        f"De acuerdo con la Tabla 310-15(b)(16) a 90 °C en cobre, se selecciona como mínimo calibre {sample_st.dc_wire_gauge} tipo PV Wire."
     )
 
+    # 6.3 DC Voltage Drop
     _add_heading(doc, "6.3 Cálculo de caída de tensión", 2)
     _add_body(
         doc,
-        "Fórmula aplicada: e = 2 × Imáx × Z × L; %e = (e / E) × 100, verificando que todos los circuitos queden por debajo "
-        "del 3 % máximo recomendado por la norma."
+        f"Cálculo de caída de tensión en volts (V) y caída de tensión en porcentaje (%) para la cadena {sample_st.string_id} "
+        f"del inversor {sample_st.inverter}, sección de paneles solares a gabinete CD."
+    )
+    z_sample_dc = lookup_impedance(sample_st.dc_wire_gauge, "Cu")
+    _add_calc_block(
+        doc,
+        "Caída de tensión en volts",
+        "e  =  2  ×  Imáx  ×  Z  ×  L",
+        [
+            ("e", "Caída de tensión en volts"),
+            ("Imáx", "Corriente máxima"),
+            ("Z", f"Impedancia del conductor {sample_st.dc_wire_gauge} en cobre (Tabla 9)"),
+            ("L", "Longitud máxima de trayectoria de los conductores"),
+        ],
+        [
+            ("Imáx", f"{sample_st.imax:.2f}", "A"),
+            ("Z", f"{z_sample_dc:.3f}", "Ω/km"),
+            ("L", f"{sample_st.len_array_to_box_m:.2f}", "m"),
+        ],
+        "e",
+        f"{sample_st.vdrop_array_to_box_v:.2f}  V",
+    )
+    _add_calc_block(
+        doc,
+        "Caída de tensión en porcentaje",
+        "%e  =  ( e / E )  ×  100",
+        [
+            ("%e", "Caída de tensión en porcentaje"),
+            ("e", "Caída de tensión en volts"),
+            ("E", "Tensión de operación de la cadena"),
+        ],
+        [
+            ("e", f"{sample_st.vdrop_array_to_box_v:.2f}", "V"),
+            ("E", f"{sample_st.string_voc:.2f}", "V"),
+        ],
+        "%e",
+        f"{sample_st.vdrop_array_to_box_pct:.2f}%",
+    )
+    _add_body(
+        doc,
+        f"Con los cálculos anteriores para la cadena {sample_st.string_id} del inversor {sample_st.inverter}, podemos ver que el cable "
+        f"calibre {sample_st.dc_wire_gauge} con temperatura máxima de operación del aislamiento del conductor a 90°C y material en cobre, "
+        "cumple por ampacidad y queda dentro del 3% de caída de tensión que la norma recomienda como máximo."
+    )
+    _add_body(
+        doc,
+        "Ya que en todas las cadenas se utiliza el mismo panel solar, el procedimiento para realizar el cálculo es el mismo. "
+        "A manera de resumen en la siguiente tabla se muestran los resultados de caída de tensión en volts (V) y en porcentaje (%) "
+        "de cada cadena de los inversores."
     )
     dc_drop_rows = []
     for st in data.strings:
@@ -732,10 +1220,25 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     _add_heading(doc, "6.5 Selección de protecciones en corriente directa", 2)
     _add_heading(doc, "6.5.1 Protecciones contra sobrecorrientes", 2)
     iia_dc = round(imax_sample * 1.25, 2)
+    _add_calc_block(
+        doc,
+        "Cálculo de protección contra sobrecorriente en CD",
+        "Iia  =  Imáx  ×  FS",
+        [
+            ("Iia", "Capacidad mínima del dispositivo de protección"),
+            ("Imáx", "Corriente máxima del circuito fotovoltaico"),
+            ("FS", "Factor de seguridad (125%)"),
+        ],
+        [
+            ("Imáx", f"{imax_sample:.2f}", "A"),
+            ("FS", "1.25", ""),
+        ],
+        "Iia",
+        f"{iia_dc:.2f}  A",
+    )
     _add_body(
         doc,
-        f"Iia = Imáx × FS = {imax_sample:.2f} A × 1.25 = {iia_dc:.2f} A. Se selecciona protección comercial de {data.dc_breaker_rating} "
-        f"(Marca {data.dc_breaker_brand}, modelo {data.dc_breaker_model}, 1000 Vcd)."
+        f"Se selecciona protección comercial de {data.dc_breaker_rating} (Marca {data.dc_breaker_brand}, modelo {data.dc_breaker_model}, 1000 Vcd)."
     )
 
     _add_heading(doc, "6.5.2 Protecciones contra sobretensión", 2)
@@ -748,7 +1251,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     _add_heading(doc, "6.6 Selección de conductor de puesta a tierra de equipos", 2)
     _add_body(
         doc,
-        "De acuerdo con la Tabla 250-122 de la NOM-001-SEDE-2012, para la suma de capacidades de protección en CD (23.89 A o 47.78 A), "
+        "De acuerdo con la Tabla 250-122 de la NOM-001-SEDE-2012, para la suma de capacidades de protección en CD, "
         "se selecciona conductor de puesta a tierra de equipos en aluminio calibre 4 AWG (Al-4 AWG)."
     )
 
@@ -756,18 +1259,53 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     _add_heading(doc, "7. Cálculos eléctricos en corriente alterna", 1)
     _add_heading(doc, "7.1 Cálculo del tamaño de conductores corriente alterna", 2)
     in_sample = data.inverter_max_ac_current
-    ic_ac_sample = round(in_sample / (0.58 * 0.80), 2)
+    ic_ac_sample = round(in_sample / (0.58 * 0.80), 2) if in_sample > 0 else 0.0
+    sample_ac = data.inverters_ac[0] if data.inverters_ac else InverterACInfo(1)
+
+    _add_calc_block(
+        doc,
+        "Corriente nominal y corregida por inversor (sistema trifásico)",
+        "Ic  =  In / (FT  ×  FA)",
+        [
+            ("In", f"Corriente nominal de salida por inversor ({data.inverter_power_kw:.2f} kW a {data.inverter_ac_voltage:.0f} Vca)"),
+            ("Ic", "Corriente corregida para selección de conductor"),
+            ("FT", "Factor de corrección por temperatura ambiente en azotea"),
+            ("FA", "Factor de corrección por agrupamiento"),
+        ],
+        [
+            ("In", f"{in_sample:.1f}", "A"),
+            ("FT", "0.58", ""),
+            ("FA", "0.80", ""),
+        ],
+        "Ic",
+        f"{ic_ac_sample:.2f}  A",
+    )
     _add_body(
         doc,
-        f"Para cada inversor trifásico de P = {data.inverter_power_kw:.2f} kW a E = {data.inverter_ac_voltage:.0f} V y cos(θ) = 0.91:\n"
-        f"• Corriente nominal: In = P / (√3 × Eff × cos(θ)) = {in_sample:.1f} A.\n"
-        f"• Corriente corregida (Tmáx = {data.temp_max_c:.0f} °C + sumador {data.rooftop_adder_c:.0f} °C = {data.temp_max_c + data.rooftop_adder_c:.0f} °C; FT = 0.58, FA = 0.80): "
-        f"Ic = {in_sample:.1f} / (0.58 × 0.80) = {ic_ac_sample:.2f} A.\n"
-        "Con base en la Tabla 310-15(b)(16) a 90 °C, se seleccionan conductores 1/0 AWG en cobre (Inversor a Gabinete CA) y 2/0 AWG "
-        "hacia los tableros existentes."
+        f"Con base en la Tabla 310-15(b)(16) a 90 °C, se seleccionan conductores {sample_ac.gauge_inv_to_box} en cobre "
+        f"(Inversor a Gabinete CA) y {sample_ac.gauge_box_to_panel} hacia los tableros existentes."
     )
 
     _add_heading(doc, "7.2 Cálculo de caída de tensión", 2)
+    z_ac_sample = lookup_impedance(sample_ac.gauge_box_to_panel, sample_ac.material_box_to_panel)
+    _add_calc_block(
+        doc,
+        f"Caída de tensión en corriente alterna ({sample_ac.ac_combiner_box} a {sample_ac.target_panelboard})",
+        "e  =  √3  ×  In  ×  Z  ×  L",
+        [
+            ("e", "Caída de tensión trifásica en volts"),
+            ("In", "Corriente nominal de salida del inversor"),
+            ("Z", f"Impedancia del conductor {sample_ac.gauge_box_to_panel} ({sample_ac.material_box_to_panel})"),
+            ("L", "Longitud del tramo"),
+        ],
+        [
+            ("In", f"{sample_ac.nominal_current_a:.1f}", "A"),
+            ("Z", f"{z_ac_sample:.3f}", "Ω/km"),
+            ("L", f"{sample_ac.len_box_to_panel_m:.2f}", "m"),
+        ],
+        "e",
+        f"{sample_ac.vdrop_box_to_panel_v:.2f}  V  ({sample_ac.vdrop_box_to_panel_pct:.2f}%)",
+    )
     ac_rows = []
     for inv in data.inverters_ac:
         ac_rows.append([
@@ -782,10 +1320,26 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
 
     _add_heading(doc, "7.3 Selección de protecciones en corriente alterna", 2)
     iia_ac = round(in_sample * 1.25, 2)
+    _add_calc_block(
+        doc,
+        "Cálculo de interruptor termomagnético en CA",
+        "Iia  =  In  ×  FS",
+        [
+            ("Iia", "Capacidad mínima de protección en corriente alterna"),
+            ("In", "Corriente nominal de salida del inversor"),
+            ("FS", "Factor de seguridad (125%)"),
+        ],
+        [
+            ("In", f"{in_sample:.1f}", "A"),
+            ("FS", "1.25", ""),
+        ],
+        "Iia",
+        f"{iia_ac:.2f}  A",
+    )
     _add_body(
         doc,
-        f"Iia = In × FA = {in_sample:.1f} A × 1.25 = {iia_ac:.2f} A. Se selecciona interruptor termomagnético trifásico de "
-        f"{data.ac_breaker_rating} (Marca {data.ac_breaker_brand}) para cada inversor y punto de interconexión."
+        f"Se selecciona interruptor termomagnético trifásico de {data.ac_breaker_rating} (Marca {data.ac_breaker_brand}) "
+        "para cada inversor y punto de interconexión."
     )
 
     _add_heading(doc, "7.4 Cálculo de tamaño de conductor de puesta a tierra de equipos", 2)
