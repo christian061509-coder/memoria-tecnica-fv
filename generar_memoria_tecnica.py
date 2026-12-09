@@ -602,6 +602,40 @@ def _select_commercial_breaker(iia: float) -> int:
     return ratings[-1]
 
 
+def _lookup_ft_90c(t_est_c: float) -> float:
+    """NOM-001-SEDE-2012 Tabla 310-15(b)(2)(a) temperature correction factor for 90 °C."""
+    table = [
+        (25, 1.04), (30, 1.00), (35, 0.96), (40, 0.91), (45, 0.87),
+        (50, 0.82), (55, 0.76), (60, 0.71), (65, 0.65), (70, 0.58),
+        (75, 0.50), (80, 0.41), (85, 0.29),
+    ]
+    for limit, ft in table:
+        if t_est_c <= limit:
+            return ft
+    return 0.29
+
+
+def _lookup_xl_r_z(gauge: str, material: str = "Cu") -> Tuple[float, float, float]:
+    """NOM-001-SEDE-2012 Tabla 9 (XL, R, Z in Ohm/km) for 75/90°C PVC/Al/steel conduit."""
+    g = gauge.replace("AWG", "").replace("kcmil", "").strip().upper()
+    cu_tbl = {
+        "14": (0.190, 10.2, 8.90), "12": (0.177, 6.6, 5.60), "10": (0.164, 3.9, 3.60),
+        "8": (0.171, 2.56, 2.30), "6": (0.167, 1.61, 1.48), "4": (0.157, 1.02, 0.95),
+        "2": (0.148, 0.62, 0.62), "1/0": (0.177, 0.390, 0.347), "2/0": (0.174, 0.310, 0.289),
+        "3/0": (0.171, 0.246, 0.236), "4/0": (0.167, 0.197, 0.197),
+    }
+    al_tbl = {
+        "6": (0.167, 2.66, 2.35), "4": (0.157, 1.67, 1.48), "2": (0.148, 1.05, 0.95),
+        "1/0": (0.177, 0.660, 0.590), "2/0": (0.174, 0.520, 0.470), "3/0": (0.171, 0.410, 0.380),
+        "4/0": (0.167, 0.330, 0.310),
+    }
+    tbl = cu_tbl if material.lower() == "cu" else al_tbl
+    if g in tbl:
+        return tbl[g]
+    z = lookup_impedance(gauge, material)
+    return (0.177, z, z)
+
+
 def _select_egc_nom_250_122(breaker_a: int, material: str = "Cu") -> str:
     cu_table = [
         (15, "14 AWG"), (20, "12 AWG"), (60, "10 AWG"), (100, "8 AWG"),
@@ -769,12 +803,60 @@ def _add_inverter_string_table(doc: Document, inv_idx: int, st_list: List[String
     _apply_font(p_cap.add_run(f"Tabla {table_num} Configuración de cadenas en Inversor {inv_idx}"), 9.0, bold=False, color=MUTED_SLATE)
 
 
+def _add_inverter_dc_protection_table(
+    doc: Document, inv_idx: int, st_list: List[StringInfo], table_num: int
+) -> None:
+    """Renders 1 DC protection table per inverter matching the original layout (1000249275.jpg)."""
+    headers = ["", "Número de cadena", "Imáx [A]", "FS", "Iia [A]", "Protección [A]"]
+    table = doc.add_table(rows=1 + len(st_list), cols=6)
+    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+    for c_idx, label in enumerate(headers):
+        cell = table.rows[0].cells[c_idx]
+        cell.text = ""
+        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        _set_cell_fill(cell, RESULT_BOX_HEX)
+        _set_cell_padding(cell, top=65, bottom=65, left=80, right=80)
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p.add_run(label), 9.0, bold=False, color=DARK_SLATE)
+
+    for r_idx, st in enumerate(st_list):
+        iia_st = round(st.imax * 1.25, 2)
+        brk_st = _select_commercial_breaker(iia_st)
+        row = table.rows[r_idx + 1]
+        vals = ["", st.string_id, f"{st.imax:.2f}", "1.25", f"{iia_st:.2f}".rstrip("0").rstrip("."), str(brk_st)]
+        for c_idx, val in enumerate(vals):
+            cell = row.cells[c_idx]
+            cell.text = ""
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            _set_cell_padding(cell, top=60, bottom=60, left=80, right=80)
+            p = cell.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _apply_font(p.add_run(val), 9.0)
+
+    inv_cell = table.cell(0, 0).merge(table.cell(len(st_list), 0))
+    inv_cell.text = ""
+    inv_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+    _set_cell_fill(inv_cell, RESULT_BOX_HEX)
+    p_inv = inv_cell.paragraphs[0]
+    p_inv.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _apply_font(p_inv.add_run(f"Inversor {inv_idx}"), 9.5, bold=False, color=DARK_SLATE)
+
+    p_cap = doc.add_paragraph()
+    p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_cap.paragraph_format.space_before = Pt(3)
+    p_cap.paragraph_format.space_after = Pt(10)
+    _apply_font(p_cap.add_run(f"Tabla {table_num} Cálculo de protecciones contra sobrecorriente de Inversor {inv_idx}"), 9.0, bold=False, color=DARK_SLATE)
+
+
 def _add_heading(doc: Document, text: str, level: int = 1) -> None:
-    p = doc.add_paragraph()
+    p = doc.add_paragraph(style=f"Heading {min(level, 3)}")
     p.paragraph_format.space_before = Pt(12 if level == 1 else 8)
     p.paragraph_format.space_after = Pt(4)
     p.paragraph_format.keep_with_next = True
-    _apply_font(p.add_run(text), 12 if level == 1 else 10.5, bold=True, color=DARK_SLATE if level == 1 else MUTED_SLATE)
+    _apply_font(p.add_run(text), 12 if level == 1 else 10.5, bold=True, color=DARK_SLATE)
 
 
 def _add_body(doc: Document, text: str, bold: bool = False, space_after: float = 5) -> None:
@@ -882,7 +964,9 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             rFonts.set(qn("w:cs"), FONT_NAME)
 
     for section in doc.sections:
-        section.top_margin = Cm(2.2)
+        section.header_distance = Cm(0.8)
+        section.footer_distance = Cm(1.0)
+        section.top_margin = Cm(2.9)
         section.bottom_margin = Cm(2.0)
         section.left_margin = Cm(2.2)
         section.right_margin = Cm(2.2)
@@ -954,17 +1038,40 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
 
     # --- 1. Table of Contents ---
     _add_heading(doc, "1. Contenido", 1)
-    toc_items = [
-        "1. Contenido",
-        "2. Hoja de datos para revisión y aprobación de los involucrados",
-        "3. Introducción (3.1 Objetivo, 3.2 Descripción y antecedentes, 3.3 Alcances)",
-        "4. Descripción del proyecto eléctrico (4.1 Ubicación, 4.2 Macro localización, 4.3 Climatología)",
-        "5. Características de los componentes principales (5.1 Paneles, 5.2 Inversores, 5.3 Diseño)",
-        "6. Cálculos eléctricos en corriente directa (6.1 Cadenas, 6.2 Conductores, 6.3 Caída de tensión, 6.4 Especificación PV Wire, 6.5 Protecciones, 6.6 Puesta a tierra)",
-        "7. Cálculos eléctricos en corriente alterna (7.1 Conductores, 7.2 Caída de tensión, 7.3 Protecciones, 7.4 Puesta a tierra)",
+    toc_entries = [
+        (0, "1. Contenido"),
+        (0, "2. Hoja de datos para revisión y aprobación de los involucrados"),
+        (0, "3. Introducción"),
+        (1, "3.1 Objetivo"),
+        (1, "3.2 Descripción y antecedentes de la obra"),
+        (1, "3.3 Alcances de proyecto"),
+        (0, "4. Descripción del proyecto eléctrico"),
+        (1, "4.1 Datos generales de ubicación de la planta fotovoltaica"),
+        (1, "4.2 Macro localización geográfica"),
+        (1, "4.3 Información climatológica"),
+        (0, "5. Características de los componentes principales del sistema"),
+        (1, f"5.1 Paneles solares ({data.module_qty} piezas)"),
+        (1, f"5.2 Inversor eléctrico ({data.inverter_qty} piezas)"),
+        (1, "5.3 Características de diseño"),
+        (0, "6. Cálculos eléctricos en corriente directa"),
+        (1, "6.1 Distribución de cadenas en corriente directa"),
+        (1, "6.2 Cálculo del tamaño de conductores corriente directa"),
+        (1, "6.3 Cálculo de caída de tensión"),
+        (1, "6.4 Conductores en corriente directa"),
+        (1, "6.5 Selección de protecciones en corriente directa"),
+        (1, "6.6 Selección de conductor de puesta a tierra de equipos"),
+        (0, "7. Cálculos eléctricos en corriente alterna"),
+        (1, "7.1 Cálculo del tamaño de conductores corriente alterna"),
+        (1, "7.2 Cálculo de caída de tensión"),
+        (1, "7.3 Selección de protecciones en corriente alterna"),
+        (1, "7.4 Cálculo de tamaño de conductor de puesta a tierra de equipos"),
     ]
-    for item in toc_items:
-        _add_body(doc, f"• {item}")
+    for indent_lvl, label in toc_entries:
+        p_toc = doc.add_paragraph()
+        p_toc.paragraph_format.left_indent = Cm(0.8 * indent_lvl)
+        p_toc.paragraph_format.space_before = Pt(3 if indent_lvl == 0 else 1)
+        p_toc.paragraph_format.space_after = Pt(2)
+        _apply_font(p_toc.add_run(label), 10.0, bold=(indent_lvl == 0), color=DARK_SLATE)
     doc.add_page_break()
 
     # --- 2. Sign-Off Sheet ---
@@ -1037,76 +1144,147 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     _add_body(doc, "[Insertar aquí imagen de ubicación satelital / mapa del inmueble y planta arquitectónica de techumbre]")
 
     _add_heading(doc, "4.3 Información climatológica", 2)
+    lat_str, lon_str = "[Latitud]", "[Longitud]"
+    if "," in data.coordinates:
+        parts = [p.strip() for p in data.coordinates.split(",", 1)]
+        if len(parts) == 2:
+            lat_str, lon_str = f"{parts[0]}°", f"{parts[1]}°"
+
     _add_body(
         doc,
-        f"Con base en los datos históricos de temperatura ambiente registrados por el Servicio Meteorológico Nacional (CONAGUA) "
-        f"para la ubicación de {data.city}, se consideran una temperatura mínima diaria de {_fmt_temp_int(data.temp_min_c)} y "
-        f"una temperatura máxima diaria de {_fmt_temp_int(data.temp_max_c)}. A partir de estos valores se determina la "
-        "temperatura de operación mínima y máxima de la celda fotovoltaica:"
+        f"Por información obtenida del servicio meteorológico nacional de la estación [Estación meteorológica], "
+        f"latitud: {lat_str}, longitud: {lon_str}, altura: {data.elevation_masl} m.s.n.m. y periodo: [Periodo]."
     )
-    _add_calc_block(
+    _add_body(
         doc,
-        "Temperatura mínima de operación de la celda",
-        "Tcel mín  =  Tmín  +  ( Gmín / 800 ) × 25",
-        [
-            ("Tcel mín", "Temperatura mínima de la celda fotovoltaica"),
-            ("Tmín", "Temperatura ambiente mínima del sitio"),
-            ("Gmín", "Irradiancia mínima de referencia (100 W/m²)"),
-        ],
-        [
-            ("Tmín", _fmt_temp_int(data.temp_min_c, ""), "°C"),
-            ("Gmín", f"{data.irradiance_min:.0f}", "W/m²"),
-        ],
-        "Tcel mín",
-        _fmt_temp(data.cell_temp_min_c),
+        f"Las temperaturas registradas en la localidad son: Temperatura mínima diaria {_fmt_temp_int(data.temp_min_c, '°C')}, "
+        f"Temperatura máxima diaria {_fmt_temp_int(data.temp_max_c, '°C')} (mes de [Mes])."
     )
-    _add_calc_block(
-        doc,
-        "Temperatura máxima de operación de la celda",
-        "Tcel máx  =  Tmáx  +  ( Gmáx / 800 ) × 25",
-        [
-            ("Tcel máx", "Temperatura máxima de la celda fotovoltaica"),
-            ("Tmáx", "Temperatura ambiente máxima del sitio"),
-            ("Gmáx", "Irradiancia máxima de referencia (1000 W/m²)"),
-        ],
-        [
-            ("Tmáx", _fmt_temp_int(data.temp_max_c, ""), "°C"),
-            ("Gmáx", f"{data.irradiance_max:.0f}", "W/m²"),
-        ],
-        "Tcel máx",
-        _fmt_temp(data.cell_temp_max_c),
+    p_cl = doc.add_paragraph()
+    p_cl.paragraph_format.space_after = Pt(6)
+    p_cl.paragraph_format.line_spacing = 1.15
+    _apply_font(
+        p_cl.add_run(
+            "Por lo tanto, para el factor de corrección por temperatura ambiental en las instalaciones eléctricas, "
+            "tomaremos la temperatura máxima registrada la cual es de "
+        ),
+        10.0,
     )
+    _apply_font(p_cl.add_run(f"{_fmt_temp_int(data.temp_max_c, '°C')}."), 10.0, bold=True)
 
     # --- 5. Main System Components ---
     _add_heading(doc, "5. Características de los componentes principales del sistema", 1)
     _add_heading(doc, f"5.1 Paneles solares ({data.module_qty} piezas)", 2)
-    _add_table(
-        doc,
-        ["Parámetro", "Especificación"],
-        [
-            ["Marca / Modelo", f"{data.module_brand} / {data.module_model}"],
-            ["Potencia nominal (Pmáx)", f"{data.module_power_wp:.0f} Wp"],
-            ["Tensión en punto de máxima potencia (Vmp)", f"{data.module_vmp:.2f} V"],
-            ["Corriente en máxima potencia (Imp)", f"{data.module_imp:.2f} A"],
-            ["Tensión en circuito abierto (Voc)", f"{data.module_voc:.2f} V"],
-            ["Corriente de corto circuito (Isc)", f"{data.module_isc:.2f} A"],
-            ["Garantía", f"{data.module_warranty_yrs} años"],
-        ],
+
+    for lbl, val in [
+        ("Marca: ", data.module_brand),
+        ("Modelo: ", data.module_model),
+        ("Garantía: ", f"{data.module_warranty_yrs} años"),
+    ]:
+        p_m = doc.add_paragraph()
+        p_m.paragraph_format.left_indent = Cm(0.5)
+        p_m.paragraph_format.space_after = Pt(1)
+        _apply_font(p_m.add_run(lbl), 10.0, bold=True)
+        _apply_font(p_m.add_run(val), 10.0, bold=False)
+
+    _add_body(doc, "Datos mecánicos:", bold=True, space_after=2)
+    for item in [
+        "Células solares: Monocristalina",
+        "Distribución de células: [Número de celdas]",
+        "Dimensiones del módulo: [Largo x Ancho x Espesor mm]",
+        "Peso: [Peso kg]",
+        "Marco: Aluminio anodizado",
+        "Caja de conexiones: IP68",
+        "Cables: Resistentes a los rayos UV, sección 4 mm²",
+    ]:
+        p_b = doc.add_paragraph()
+        p_b.paragraph_format.left_indent = Cm(0.8)
+        p_b.paragraph_format.space_after = Pt(1)
+        _apply_font(p_b.add_run(f"•  {item}"), 10.0)
+
+    _add_body(doc, "Datos eléctricos:", bold=True, space_after=2)
+    for item in [
+        f"Potencia nominal Pmáx: {data.module_power_wp:.0f} Wp",
+        f"Tensión en punto de máxima potencia Vmp: {data.module_vmp:.2f} V",
+        f"Intensidad de corriente en máxima potencia Imp: {data.module_imp:.2f} A",
+        f"Tensión en circuito abierto Voc: {data.module_voc:.2f} V",
+        f"Corriente de corto circuito Isc: {data.module_isc:.2f} A",
+    ]:
+        p_b = doc.add_paragraph()
+        p_b.paragraph_format.left_indent = Cm(0.8)
+        p_b.paragraph_format.space_after = Pt(1)
+        _apply_font(p_b.add_run(f"•  {item}"), 10.0)
+
+    p_fig_m = doc.add_paragraph()
+    p_fig_m.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_fig_m.paragraph_format.space_before = Pt(14)
+    p_fig_m.paragraph_format.space_after = Pt(10)
+    _apply_font(
+        p_fig_m.add_run(f"[Insertar imagen del panel solar]\n\nFigura 3 Panel solar Marca: {data.module_brand} Modelo: {data.module_model}"),
+        9.0,
     )
 
     _add_heading(doc, f"5.2 Inversor eléctrico ({data.inverter_qty} piezas)", 2)
-    _add_table(
-        doc,
-        ["Parámetro", "Especificación"],
-        [
-            ["Marca / Modelo", f"{data.inverter_brand} / {data.inverter_model}"],
-            ["Potencia nominal de salida CA", f"{data.inverter_power_kw:.2f} kW ({data.inverter_power_kva:.2f} kVA máx.)"],
-            ["Tensión nominal CA / Sistema", f"{data.inverter_ac_voltage:.0f} Vca (3F / N / PE, 60 Hz)"],
-            ["Corriente máxima de salida CA", f"{data.inverter_max_ac_current:.1f} A"],
-            ["MPPT independientes / Rango de entrada", f"{data.inverter_mppt_count} MPPT ({data.inverter_mppt_range})"],
-            ["Corriente máxima por MPPT", f"{data.inverter_imax_mppt:.0f} A"],
-            ["Garantía", f"{data.inverter_warranty_yrs} años"],
-        ],
+    in_per_inv = data.inverter_max_ac_current
+    if data.inverter_power_kw > 0 and data.inverter_ac_voltage > 0:
+        i_th = (data.inverter_power_kw * 1000.0) / (math.sqrt(3.0) * data.inverter_ac_voltage)
+        if in_per_inv <= 0 or (data.inverter_qty >= 2 and in_per_inv > i_th * 1.45):
+            in_per_inv = round(i_th, 1)
+
+    for lbl, val in [
+        ("Marca: ", data.inverter_brand),
+        ("Modelo: ", data.inverter_model),
+        ("Garantía: ", f"{data.inverter_warranty_yrs} años"),
+    ]:
+        p_i = doc.add_paragraph()
+        p_i.paragraph_format.left_indent = Cm(0.5)
+        p_i.paragraph_format.space_after = Pt(1)
+        _apply_font(p_i.add_run(lbl), 10.0, bold=True)
+        _apply_font(p_i.add_run(val), 10.0, bold=False)
+
+    _add_body(doc, "Datos mecánicos:", bold=True, space_after=2)
+    for item in [
+        "Protección para el medio ambiente: Tipo 4X / IP66",
+        "Enfriamiento: Ventilador redundante inteligente",
+        "Dimensiones (W/H/D): [Dimensiones mm]",
+        "Peso: [Peso kg]",
+    ]:
+        p_b = doc.add_paragraph()
+        p_b.paragraph_format.left_indent = Cm(0.8)
+        p_b.paragraph_format.space_after = Pt(1)
+        _apply_font(p_b.add_run(f"•  {item}"), 10.0)
+
+    _add_body(doc, "Datos eléctricos:", bold=True, space_after=2)
+    for item in [
+        f"Número de MPPT independientes: {data.inverter_mppt_count}",
+        f"Número de entrada por cada MPPT: {data.inverter_inputs_per_mppt}",
+        f"Rango de tensión nominal de entrada por MPPT: {data.inverter_mppt_range}",
+        f"Intensidad de corriente máxima de entrada por MPPT (Idc máx): {data.inverter_imax_mppt:.0f} A",
+        f"Perfil de red para conexión en corriente alterna: 3 / (N)-PE, {data.inverter_ac_voltage:.0f} V",
+        f"Tensión nominal del perfil de red para conexión en corriente alterna: {data.inverter_ac_voltage:.0f} V",
+        "Frecuencia nominal del perfil de red para conexión en corriente alterna (fr): 60 Hz",
+        f"Corriente Máxima nominal de salida de red: {in_per_inv:.1f} A",
+        f"Potencia real nominal de salida en corriente alterna (Pacr @cosφ=1): {data.inverter_power_kw:.0f} kW",
+        f"Potencia aparente máxima de salida en corriente alterna (S máx): {data.inverter_power_kva:.0f} kVA",
+    ]:
+        p_b = doc.add_paragraph()
+        p_b.paragraph_format.left_indent = Cm(0.8)
+        p_b.paragraph_format.space_after = Pt(1)
+        _apply_font(p_b.add_run(f"•  {item}"), 10.0)
+
+    p_cert = doc.add_paragraph()
+    p_cert.paragraph_format.space_before = Pt(4)
+    p_cert.paragraph_format.space_after = Pt(6)
+    _apply_font(p_cert.add_run("Certificaciones: "), 10.0, bold=True)
+    _apply_font(p_cert.add_run("UL 1741, UL 1699B, UL 1998, IEEE 1547, FCC, UL 1741SA."), 10.0)
+
+    p_fig_i = doc.add_paragraph()
+    p_fig_i.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_fig_i.paragraph_format.space_before = Pt(14)
+    p_fig_i.paragraph_format.space_after = Pt(10)
+    _apply_font(
+        p_fig_i.add_run(f"[Insertar imagen del inversor]\n\nFigura 4 Inversor Marca: {data.inverter_brand} Modelo: {data.inverter_model}"),
+        9.0,
     )
 
     _add_heading(doc, "5.3 Características de diseño", 2)
@@ -1265,15 +1443,36 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
 
     _add_heading(doc, "6.5 Selección de protecciones en corriente directa", 2)
     _add_heading(doc, "6.5.1 Protecciones contra sobrecorrientes", 2)
+    _add_body(
+        doc,
+        "De acuerdo con el inciso (a) y (b) del artículo 690-8, se dimensionan las protecciones contra sobrecorriente de los circuitos de corriente directa:"
+    )
+    for norm_line in [
+        "a) Cálculo de la corriente máxima del circuito. La corriente máxima para un circuito específico se debe calcular de acuerdo con (1) hasta (4) siguientes.",
+        "NOTA: Cuando se aplican los requisitos de (a)(1) y (b)(1), el factor de multiplicación resultante es del 156 por ciento.",
+        "1) Corrientes del circuito de la fuente fotovoltaica. La corriente máxima debe ser la suma de la corriente de cortocircuito de los módulos en paralelo, multiplicado por el 125 por ciento.",
+        "2) Corrientes del circuito fotovoltaico de salida. La corriente máxima debe ser la suma de las corrientes máximas de los circuitos de las fuentes en paralelo, como se calcula en el inciso (1) anterior.",
+        "3) Corriente del circuito de salida del inversor. La corriente máxima debe ser la corriente permanente de salida del inversor.",
+        "4) Corriente del circuito de entrada de un inversor autónomo. La corriente máxima debe ser la corriente permanente de entrada del inversor autónomo, cuando el inversor esté produciendo su potencia nominal a la tensión más baja de entrada.",
+        "b) Ampacidad y valor nominal de los dispositivos de protección contra sobrecorriente. Se considerarán como constantes las corrientes de los sistemas fotovoltaicos.",
+        "1) Dispositivos de Sobrecorriente. Donde son requeridos, los dispositivos de sobrecorriente deben ser seleccionados como es requerido en (a) hasta (d) siguientes:",
+        "a. Conducir no menos del 125 por ciento de la corriente máxima calculada en 690-8.",
+    ]:
+        p_n = doc.add_paragraph()
+        p_n.paragraph_format.left_indent = Cm(0.8 if norm_line[0].isdigit() or norm_line.startswith("a.") else 0.3)
+        p_n.paragraph_format.space_after = Pt(2)
+        _apply_font(p_n.add_run(norm_line), 9.5)
+
     iia_dc = round(imax_sample * 1.25, 2)
+    dc_brk_a = _select_commercial_breaker(iia_dc)
     _add_calc_block(
         doc,
-        "Cálculo de protección contra sobrecorriente en CD",
+        "Corriente de operación de las protecciones",
         "Iia  =  Imáx  ×  FS",
         [
-            ("Iia", "Capacidad mínima del dispositivo de protección"),
-            ("Imáx", "Corriente máxima del circuito fotovoltaico"),
-            ("FS", "Factor de seguridad (125%)"),
+            ("Iia", "Corriente de interruptor automático"),
+            ("Imáx", "Corriente máxima"),
+            ("FS", "Factor de seguridad"),
         ],
         [
             ("Imáx", f"{imax_sample:.2f}", "A"),
@@ -1282,35 +1481,134 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         "Iia",
         f"{iia_dc:.2f}  A",
     )
+    p_sel = doc.add_paragraph()
+    p_sel.paragraph_format.space_after = Pt(5)
+    _apply_font(
+        p_sel.add_run(
+            f"De acuerdo con los cálculos anteriores el tamaño de la protección en corriente directa debe soportar {iia_dc:.2f} A, "
+            "por cuestiones comerciales se selecciona el tamaño comercial superior de "
+        ),
+        10.0,
+    )
+    _apply_font(p_sel.add_run(f"{dc_brk_a} A"), 10.0, bold=True)
+    _apply_font(
+        p_sel.add_run(f" (Marca {data.dc_breaker_brand}, modelo {data.dc_breaker_model}, 1000 Vcd)."),
+        10.0,
+    )
     _add_body(
         doc,
-        f"Se selecciona protección comercial de {data.dc_breaker_rating} (Marca {data.dc_breaker_brand}, modelo {data.dc_breaker_model}, 1000 Vcd)."
+        "Ya que en todas las cadenas se utiliza el mismo panel solar, el procedimiento para realizar el cálculo es el mismo. "
+        "A manera de resumen en las siguientes tablas se muestran los resultados de los cálculos desarrollados para cálculo "
+        "de protección contra sobrecorriente de cada cadena de los inversores."
     )
+    for inv_idx in sorted(inv_groups.keys()):
+        _add_inverter_dc_protection_table(doc, inv_idx, inv_groups[inv_idx], tbl_counter)
+        tbl_counter += 1
 
     _add_heading(doc, "6.5.2 Protecciones contra sobretensión", 2)
     _add_body(
         doc,
-        f"A la salida de las cadenas se instalan dispositivos de protección contra sobretensiones (SPD) marca {data.spd_brand}, "
-        "Clase II, tecnología MOV, tensión máxima 1000/1100 V, In = 18 kA, Itotal = 40 kA, Up = 5000 V, alojados en gabinetes metálicos."
+        "Para la protección de cada cadena se instalarán protecciones contra sobretensión a la salida de los paneles solares."
     )
+    _add_body(
+        doc,
+        f"Se seleccionan dispositivos de protección contra sobretensión (SPD), marca {data.spd_brand}, clase II, del tipo limitador "
+        "de voltaje, con tecnología de varistor de óxido de metal (MOV), voltaje de funcionamiento máximo 1000 V, nivel de "
+        "protección de voltaje (Up) 5000 V, corriente de descarga nominal (In) 18 kA, corriente de descarga total (Itotal) 40 kA "
+        "y modo de protección L+ / PE, L- / PE. Se instalarán en gabinetes metálicos ubicados al final de la cadena:"
+    )
+    cd_boxes: List[str] = []
+    for st in data.strings:
+        box_name = st.dc_combiner_box.strip() if st.dc_combiner_box else ""
+        if box_name and box_name not in cd_boxes:
+            cd_boxes.append(box_name)
+    if not cd_boxes:
+        cd_boxes = [f"Gabinete CD{i}" for i in sorted(inv_groups.keys())] or ["Gabinete CD1"]
+    for idx_box, box_name in enumerate(cd_boxes, start=1):
+        vmax_spd = "1000 V" if idx_box == 1 else "1100 V"
+        p_spd = doc.add_paragraph()
+        p_spd.paragraph_format.left_indent = Cm(0.8)
+        p_spd.paragraph_format.space_after = Pt(2)
+        _apply_font(
+            p_spd.add_run(f"•  {box_name} - SPD clase II – {data.spd_brand} - {vmax_spd} - In=18 kA - Itotal= 40 kA – Up=5000 V"),
+            10.0,
+        )
 
     _add_heading(doc, "6.6 Selección de conductor de puesta a tierra de equipos", 2)
     _add_body(
         doc,
-        "De acuerdo con la Tabla 250-122 de la NOM-001-SEDE-2012, para la suma de capacidades de protección en CD, "
-        "se selecciona conductor de puesta a tierra de equipos en aluminio calibre 4 AWG (Al-4 AWG)."
+        "El cálculo del tamaño del conductor de puesta a tierra de equipos se selecciona de la tabla 250-122 "
+        "(Tamaño de los conductores de puesta a tierra de equipos) de la NOM-001-SEDE-2012, basado en la suma de las "
+        "capacidades de los dispositivos de protección de sobrecorriente de cada gabinete en corriente directa."
     )
+    first_inv_idx = sorted(inv_groups.keys())[0] if inv_groups else 1
+    first_inv_cnt = len(inv_groups.get(first_inv_idx, [])) or 1
+    itotal_dc_prot = first_inv_cnt * dc_brk_a
+    egc_dc_al = _select_egc_nom_250_122(itotal_dc_prot, "Al")
+    _add_calc_block(
+        doc,
+        f"Selección de conductor de puesta a tierra de equipos para Gabinete CD1 (Inversor {first_inv_idx})",
+        "Itotal  =  N_cadenas  ×  I_protección",
+        [
+            ("Itotal", "Suma de capacidades de protección en el gabinete CD"),
+            ("N_cadenas", "Número de cadenas conectadas al gabinete"),
+            ("I_protección", "Capacidad comercial de protección por cadena"),
+        ],
+        [
+            ("N_cadenas", str(first_inv_cnt), "cadenas"),
+            ("I_protección", str(dc_brk_a), "A"),
+            ("Itotal", str(itotal_dc_prot), "A"),
+        ],
+        "Conductor de puesta a tierra de equipos (CPTE)",
+        f"Al {egc_dc_al}   Conductor de aluminio",
+    )
+    _add_body(
+        doc,
+        "A manera de resumen en la siguiente tabla se muestra la selección del conductor de puesta a tierra de equipos "
+        "para cada gabinete en corriente directa conforme a la Tabla 250-122 de la NOM-001-SEDE-2012."
+    )
+    dc_egc_rows = []
+    for inv_idx in sorted(inv_groups.keys()):
+        st_cnt = len(inv_groups[inv_idx])
+        i_sum = st_cnt * dc_brk_a
+        egc_inv_al = _select_egc_nom_250_122(i_sum, "Al")
+        dc_egc_rows.append([
+            f"Gabinete CD{inv_idx} (Inversor {inv_idx})",
+            str(st_cnt),
+            f"{dc_brk_a} A",
+            f"{i_sum} A",
+            f"Al {egc_inv_al}",
+        ])
+    _add_table(
+        doc,
+        ["Sección", "Cadenas", "Protección / Cadena", "Corriente total [A]", "Conductor de puesta a tierra [AWG]"],
+        dc_egc_rows,
+        caption=f"Tabla {tbl_counter} Tamaño de conductor de puesta a tierra de equipos en corriente directa",
+    )
+    tbl_counter += 1
 
     # --- 7. AC Electrical Calculations ---
     _add_heading(doc, "7. Cálculos eléctricos en corriente alterna", 1)
     _add_heading(doc, "7.1 Cálculo del tamaño de conductores corriente alterna", 2)
 
-    # Ensure per-inverter AC current matches single-inverter kW rating (avoid summed multi-inverter current)
+    # Calculate per-inverter nominal AC current (using cos_phi = 0.91 if P/(sqrt(3)*V) differs from datasheet In)
+    cos_phi = 0.91
     in_sample = data.inverter_max_ac_current
     if data.inverter_power_kw > 0 and data.inverter_ac_voltage > 0:
-        i_theoretical = (data.inverter_power_kw * 1000.0) / (math.sqrt(3.0) * data.inverter_ac_voltage)
-        if in_sample <= 0 or (data.inverter_qty >= 2 and in_sample > i_theoretical * 1.45):
-            in_sample = round(i_theoretical, 2)
+        i_pf91 = (data.inverter_power_kw * 1000.0) / (math.sqrt(3.0) * data.inverter_ac_voltage * cos_phi)
+        if in_sample <= 0 or (data.inverter_qty >= 2 and in_sample > i_pf91 * 1.35):
+            in_sample = round(i_pf91, 2)
+        else:
+            # Derive effective cos_phi from datasheet current when consistent with single inverter
+            i_unity = (data.inverter_power_kw * 1000.0) / (math.sqrt(3.0) * data.inverter_ac_voltage)
+            if in_sample > 0:
+                cos_phi = min(1.0, max(0.80, round(i_unity / in_sample, 2)))
+
+    tmax_ac = data.temp_max_c if data.temp_max_c is not None else 35.0
+    sumador_ac = data.rooftop_adder_c if data.rooftop_adder_c else 22
+    t_est_ac = tmax_ac + sumador_ac
+    ft_ac = _lookup_ft_90c(t_est_ac)
+    fa_ac = 0.80
 
     if not data.inverters_ac:
         n_inv = max(1, data.inverter_qty or len(inv_groups) or 1)
@@ -1322,120 +1620,199 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
                 nominal_current_a=in_sample,
                 ac_voltage_v=data.inverter_ac_voltage,
                 power_kw=data.inverter_power_kw,
-                ic_corrected=round(in_sample / (0.58 * 0.80), 2) if in_sample > 0 else 0.0,
+                ic_corrected=round(in_sample / (ft_ac * fa_ac), 2) if in_sample > 0 else 0.0,
             )
             for i in range(1, n_inv + 1)
         ]
     else:
         for inv in data.inverters_ac:
-            if inv.nominal_current_a <= 0 or (data.inverter_qty >= 2 and in_sample > 0 and inv.nominal_current_a > in_sample * 1.45):
+            if inv.nominal_current_a <= 0 or (data.inverter_qty >= 2 and in_sample > 0 and inv.nominal_current_a > in_sample * 1.35):
                 inv.nominal_current_a = in_sample
-                inv.ic_corrected = round(in_sample / (0.58 * 0.80), 2)
+            inv.ic_corrected = round(inv.nominal_current_a / (ft_ac * fa_ac), 2) if inv.nominal_current_a > 0 else 0.0
 
     sample_ac = data.inverters_ac[0]
-    ic_ac_sample = round(in_sample / (0.58 * 0.80), 2) if in_sample > 0 else 0.0
+    ic_ac_sample = round(in_sample / (ft_ac * fa_ac), 2) if in_sample > 0 else 0.0
 
+    _add_body(
+        doc,
+        "Cálculo de corriente nominal en (A), corriente corregida en (A) y tamaño de conductores de inversor 1 a punto de interconexión. 3(F)+1(N)+1(TF)."
+    )
     _add_calc_block(
         doc,
-        "Corriente nominal y corregida por inversor (sistema trifásico)",
-        "Ic  =  In / (FT  ×  FA)",
+        "Corriente nominal",
+        "In  =  P / ( √3 × Eff × cosθ )",
         [
-            ("In", f"Corriente nominal de salida por inversor ({data.inverter_power_kw:.2f} kW a {data.inverter_ac_voltage:.0f} Vca)"),
-            ("Ic", "Corriente corregida para selección de conductor"),
-            ("FT", "Factor de corrección por temperatura ambiente en azotea"),
-            ("FA", "Factor de corrección por agrupamiento"),
+            ("In", "Corriente nominal"),
+            ("P", "Potencia nominal"),
+            ("Eff", "Voltaje entre fases"),
+            ("cosθ", "Factor de potencia"),
+        ],
+        [
+            ("P", f"{data.inverter_power_kw:.2f}", "kW"),
+            ("Eff", f"{data.inverter_ac_voltage:.2f}", "V"),
+            ("cosθ", f"{cos_phi:.2f}", ""),
+        ],
+        "In",
+        f"{in_sample:.2f}  A",
+    )
+    _add_calc_block(
+        doc,
+        "Corriente corregida",
+        "Ic  =  In / ( FT × FA )",
+        [
+            ("Ic", "Corriente corregida"),
+            ("FT", f"Factor de corrección por temperatura para {t_est_ac:.0f} °C (310-15(b)(2)(a))"),
+            ("FA", "Factor de corrección por agrupamiento de más de 3 conductores portadores de corriente (310-15(b)(3)(a))"),
         ],
         [
             ("In", f"{in_sample:.2f}", "A"),
-            ("FT", "0.58", ""),
-            ("FA", "0.80", ""),
+            ("Tmáx", f"{tmax_ac:.0f}", "°C"),
+            ("Sumador", f"{sumador_ac:.0f}", "°C"),
+            ("Testimada", f"{t_est_ac:.0f}", "°C"),
+            ("FT", f"{ft_ac:.2f}", ""),
+            ("FA", f"{fa_ac:.2f}", ""),
         ],
         "Ic",
         f"{ic_ac_sample:.2f}  A",
     )
     _add_body(
         doc,
-        f"Con base en la Tabla 310-15(b)(16) a 90 °C, se seleccionan conductores {sample_ac.gauge_inv_to_box} en cobre "
-        f"(Inversor a Gabinete CA) y {sample_ac.gauge_box_to_panel} hacia los tableros existentes."
+        f"Por tabla 310-15(b)(16) para {ic_ac_sample:.2f} A, con temperatura máxima de operación del aislamiento del conductor a 90°C, "
+        f"se selecciona calibre {sample_ac.gauge_inv_to_box} de cobre (Inversor a Gabinete CA) y {sample_ac.gauge_box_to_panel} hacia tableros existentes."
+    )
+    _add_body(
+        doc,
+        "El procedimiento del cálculo de corriente nominal y corriente corregida es el mismo para cada sección de corriente alterna; "
+        "los valores se muestran en la siguiente tabla cumpliendo con la norma NOM-001-SEDE-2012."
     )
     ac_cond_rows = []
     for inv in data.inverters_ac:
-        ic_inv = inv.ic_corrected if inv.ic_corrected > 0 else round(inv.nominal_current_a / (0.58 * 0.80), 2)
+        ic_inv = inv.ic_corrected if inv.ic_corrected > 0 else round(inv.nominal_current_a / (ft_ac * fa_ac), 2)
         ac_cond_rows.append([
-            f"Inversor {inv.index} a {inv.ac_combiner_box}", f"{inv.nominal_current_a:.2f}", "0.58", "0.80", f"{ic_inv:.2f}", f"Cu {inv.gauge_inv_to_box}"
+            f"Inversor {inv.index} a {inv.ac_combiner_box}", f"{inv.nominal_current_a:.2f}", f"{ft_ac:.2f}", f"{fa_ac:.2f}",
+            f"{ic_inv:.2f}", "1", "Cu", inv.gauge_inv_to_box
         ])
         ac_cond_rows.append([
-            f"{inv.ac_combiner_box} a {inv.target_panelboard}", f"{inv.nominal_current_a:.2f}", "0.58", "0.80", f"{ic_inv:.2f}", f"{inv.material_box_to_panel} {inv.gauge_box_to_panel}"
+            f"{inv.ac_combiner_box} a {inv.target_panelboard}", f"{inv.nominal_current_a:.2f}", f"{ft_ac:.2f}", f"{fa_ac:.2f}",
+            f"{ic_inv:.2f}", "1", inv.material_box_to_panel, inv.gauge_box_to_panel
         ])
     _add_table(
         doc,
-        ["Sección", "In [A]", "FT", "FA", "Ic [A]", "Calibre"],
+        ["Sección", "In [A]", "FT", "FA", "Ic [A]", "Cables por fase", "Conductor", "Calibre (AWG/CM)"],
         ac_cond_rows,
-        caption=f"Tabla {tbl_counter} Selección de conductores en corriente alterna",
+        caption=f"Tabla {tbl_counter} Cálculo de corriente corregida y tamaño de conductores corriente alterna",
     )
     tbl_counter += 1
 
     _add_heading(doc, "7.2 Cálculo de caída de tensión", 2)
-    z_ac_sample = lookup_impedance(sample_ac.gauge_box_to_panel, sample_ac.material_box_to_panel)
+    _add_body(
+        doc,
+        f"Cálculo de caída de tensión en volts (V) y caída de tensión en porcentaje (%) de Inversor 1 a {sample_ac.ac_combiner_box}. 3(F)+1(N)+1(TF)."
+    )
+    xl_1, r_1, z_1 = _lookup_xl_r_z(sample_ac.gauge_inv_to_box, "Cu")
+    l_1 = sample_ac.len_inv_to_box_m if sample_ac.len_inv_to_box_m > 0 else 1.0
+    e_1 = sample_ac.vdrop_inv_to_box_v if sample_ac.vdrop_inv_to_box_v > 0 else round(math.sqrt(3.0) * sample_ac.nominal_current_a * z_1 * (l_1 / 1000.0), 2)
+    v_ac = sample_ac.ac_voltage_v if sample_ac.ac_voltage_v > 0 else data.inverter_ac_voltage
+    pct_1 = sample_ac.vdrop_inv_to_box_pct if sample_ac.vdrop_inv_to_box_pct > 0 else round((e_1 / v_ac) * 100.0, 2)
+
     _add_calc_block(
         doc,
-        f"Caída de tensión en corriente alterna ({sample_ac.ac_combiner_box} a {sample_ac.target_panelboard})",
-        "e  =  √3  ×  In  ×  Z  ×  L",
+        "Caída de tensión en volts",
+        "e  =  √3  ×  Z  ×  L  ×  In",
         [
-            ("e", "Caída de tensión trifásica en volts"),
-            ("In", "Corriente nominal de salida del inversor"),
-            ("Z", f"Impedancia del conductor {sample_ac.gauge_box_to_panel} ({sample_ac.material_box_to_panel})"),
-            ("L", "Longitud del tramo"),
+            ("e", "Caída de tensión en volts"),
+            ("In", "Corriente nominal"),
+            ("Z", f"Impedancia del conductor {sample_ac.gauge_inv_to_box} en cobre (Tabla 9)"),
+            ("L", "Longitud máxima de trayectoria de los conductores (km)"),
         ],
         [
             ("In", f"{sample_ac.nominal_current_a:.2f}", "A"),
-            ("Z", f"{z_ac_sample:.3f}", "Ω/km"),
-            ("L", f"{sample_ac.len_box_to_panel_m:.2f}", "m"),
+            ("Z", f"{z_1:.3f}", "Ω/km"),
+            ("L", f"{l_1:.2f}", "m"),
         ],
         "e",
-        f"{sample_ac.vdrop_box_to_panel_v:.2f}  V  ({sample_ac.vdrop_box_to_panel_pct:.2f}%)",
+        f"{e_1:.2f}  V",
+    )
+    _add_calc_block(
+        doc,
+        "Caída de tensión en porcentaje",
+        "%e  =  ( e / E )  ×  100",
+        [
+            ("%e", "Caída de tensión en porcentaje"),
+            ("e", "Caída de tensión en volts"),
+            ("E", "Tensión de operación entre fases"),
+        ],
+        [
+            ("e", f"{e_1:.2f}", "V"),
+            ("E", f"{v_ac:.0f}", "V"),
+        ],
+        "%e",
+        f"{pct_1:.2f}  %",
+    )
+    _add_body(
+        doc,
+        "El procedimiento del cálculo de caída de tensión es el mismo para cada sección de corriente alterna; "
+        "los valores se muestran en la siguiente tabla cumpliendo con la norma NOM-001-SEDE-2012."
     )
     ac_rows = []
     for inv in data.inverters_ac:
+        v_inv = inv.ac_voltage_v if inv.ac_voltage_v > 0 else data.inverter_ac_voltage
+        xl_a, r_a, z_a = _lookup_xl_r_z(inv.gauge_inv_to_box, "Cu")
+        l_a = inv.len_inv_to_box_m
+        e_a = inv.vdrop_inv_to_box_v if inv.vdrop_inv_to_box_v > 0 else round(math.sqrt(3.0) * inv.nominal_current_a * z_a * (l_a / 1000.0), 2)
+        pct_a = inv.vdrop_inv_to_box_pct if inv.vdrop_inv_to_box_pct > 0 else round((e_a / v_inv) * 100.0, 2)
         ac_rows.append([
-            f"Inversor {inv.index} a {inv.ac_combiner_box}", f"{inv.nominal_current_a:.2f}", inv.gauge_inv_to_box,
-            f"{inv.len_inv_to_box_m:.2f}", f"{inv.vdrop_inv_to_box_v:.2f}", f"{inv.vdrop_inv_to_box_pct:.2f}%"
+            f"Inversor {inv.index} a {inv.ac_combiner_box}",
+            f"{inv.nominal_current_a:.2f}", f"{v_inv:.0f}",
+            f"{xl_a:.3f}", f"{r_a:.3f}", f"{z_a:.3f}",
+            f"{l_a:.2f}", f"{e_a:.2f}", f"{pct_a:.2f}%",
         ])
+
+        xl_b, r_b, z_b = _lookup_xl_r_z(inv.gauge_box_to_panel, inv.material_box_to_panel)
+        l_b = inv.len_box_to_panel_m
+        e_b = inv.vdrop_box_to_panel_v if inv.vdrop_box_to_panel_v > 0 else round(math.sqrt(3.0) * inv.nominal_current_a * z_b * (l_b / 1000.0), 2)
+        pct_b = inv.vdrop_box_to_panel_pct if inv.vdrop_box_to_panel_pct > 0 else round((e_b / v_inv) * 100.0, 2)
         ac_rows.append([
-            f"{inv.ac_combiner_box} a {inv.target_panelboard}", f"{inv.nominal_current_a:.2f}", inv.gauge_box_to_panel,
-            f"{inv.len_box_to_panel_m:.2f}", f"{inv.vdrop_box_to_panel_v:.2f}", f"{inv.vdrop_box_to_panel_pct:.2f}%"
+            f"{inv.ac_combiner_box} a {inv.target_panelboard}",
+            f"{inv.nominal_current_a:.2f}", f"{v_inv:.0f}",
+            f"{xl_b:.3f}", f"{r_b:.3f}", f"{z_b:.3f}",
+            f"{l_b:.2f}", f"{e_b:.2f}", f"{pct_b:.2f}%",
         ])
     _add_table(
         doc,
-        ["Sección", "In [A]", "Calibre", "L [m]", "e [V]", "%e"],
+        ["Sección", "In [A]", "E [V]", "XL [Ω/km]", "R [Ω/km]", "Z [Ω/km]", "L [m]", "e [V]", "%e [%]"],
         ac_rows,
-        caption=f"Tabla {tbl_counter} Caída de tensión en corriente alterna",
+        caption=f"Tabla {tbl_counter} Cálculo de caída de tensión corriente alterna",
     )
     tbl_counter += 1
 
     _add_heading(doc, "7.3 Selección de protecciones en corriente alterna", 2)
     iia_ac = round(in_sample * 1.25, 2)
     breaker_ac_a = _select_commercial_breaker(iia_ac)
+    _add_body(
+        doc,
+        "Cálculo de corriente de operación de las protecciones para inversor 1 en amperes (A)."
+    )
     _add_calc_block(
         doc,
-        "Cálculo de interruptor termomagnético en CA",
-        "Iia  =  In  ×  FS",
+        "Corriente de operación de las protecciones",
+        "Iia  =  In  ×  FA",
         [
-            ("Iia", "Capacidad mínima de protección en corriente alterna"),
-            ("In", "Corriente nominal de salida del inversor"),
-            ("FS", "Factor de seguridad (125%)"),
+            ("Iia", "Corriente de interruptor automático"),
+            ("In", "Corriente nominal"),
+            ("FA", "Factor de ajuste (125%)"),
         ],
         [
             ("In", f"{in_sample:.2f}", "A"),
-            ("FS", "1.25", ""),
+            ("FA", "1.25", ""),
         ],
         "Iia",
         f"{iia_ac:.2f}  A",
     )
     _add_body(
         doc,
-        f"Se selecciona interruptor termomagnético trifásico de {breaker_ac_a} A (Marca {data.ac_breaker_brand}) "
-        "para cada inversor y punto de interconexión."
+        f"Con los cálculos anteriores y por motivos comerciales se selecciona un interruptor termomagnético de {breaker_ac_a} A "
+        f"(Marca {data.ac_breaker_brand}) para cada inversor y punto de interconexión."
     )
     prot_rows = []
     for inv in data.inverters_ac:
@@ -1477,12 +1854,13 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     for inv in data.inverters_ac:
         iia_inv = round(inv.nominal_current_a * 1.25, 2)
         brk_inv = _select_commercial_breaker(iia_inv)
-        egc_inv = _select_egc_nom_250_122(brk_inv, "Cu")
-        egc_rows.append([f"Inversor {inv.index} a {inv.ac_combiner_box}", f"{iia_inv:.2f}", f"Cu {egc_inv}"])
-        egc_rows.append([f"{inv.ac_combiner_box} a {inv.target_panelboard}", f"{iia_inv:.2f}", f"Cu {egc_inv}"])
+        egc_inv_cu = _select_egc_nom_250_122(brk_inv, "Cu")
+        egc_inv_al = _select_egc_nom_250_122(brk_inv, "Al")
+        egc_rows.append([f"Inversor {inv.index} a {inv.ac_combiner_box}", f"{iia_inv:.2f}", f"Cu {egc_inv_cu}"])
+        egc_rows.append([f"{inv.ac_combiner_box} a {inv.target_panelboard}", f"{iia_inv:.2f}", f"Al {egc_inv_al}"])
     _add_table(
         doc,
-        ["Sección", "Iia [A]", "Conductor de puesta a tierra de equipos [AWG]"],
+        ["Sección", "Iia [A]", "Conductor de puesta a tierra de equipos (AWG)"],
         egc_rows,
         caption=f"Tabla {tbl_counter} Tamaño de conductor de puesta a tierra de equipos en corriente alterna",
     )
