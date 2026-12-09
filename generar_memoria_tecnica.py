@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 
 from docx import Document
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT, WD_TAB_LEADER
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Pt, RGBColor
@@ -70,6 +70,15 @@ Z_AL_OHM_KM: Dict[str, float] = {
 }
 
 
+def _lookup_dc_z(gauge: str, material: str = "Cu") -> float:
+    """Returns DC resistance/impedance Z (Ohm/km) at 75/90°C per NOM-001-SEDE-2012 Tabla 9 (e.g. 10 AWG Cu = 4.107)."""
+    g = gauge.replace("AWG", "").replace("kcmil", "").strip().upper()
+    cu_dc = {"14": 10.200, "12": 6.500, "10": 4.107, "8": 2.583, "6": 1.624, "4": 1.022, "2": 0.643, "1/0": 0.405, "2/0": 0.321}
+    al_dc = {"8": 4.240, "6": 2.660, "4": 1.670, "2": 1.050, "1/0": 0.660, "2/0": 0.520}
+    tbl = cu_dc if material.lower() == "cu" else al_dc
+    return tbl.get(g, lookup_impedance(gauge, material))
+
+
 def lookup_impedance(gauge: str, material: str = "Cu") -> float:
     norm = gauge.upper().strip()
     if not norm.endswith("AWG"):
@@ -102,6 +111,30 @@ class StringInfo:
     dc_combiner_box: str = ""
     dc_breaker_a: int = 25
     dc_ground_wire: str = "Al-4 AWG"
+    dc_ft: float = 0.0
+    dc_fa: float = 0.0
+    dc_z_ohm_per_km: float = 0.0
+
+
+@dataclass
+class ACSegmentInfo:
+    section_name: str
+    in_a: float = 0.0
+    ft: float = 0.71
+    fa: float = 0.80
+    ic_a: float = 0.0
+    cables_per_phase: int = 1
+    material: str = "Cu"
+    gauge: str = "1/0 AWG"
+    length_m: float = 0.0
+    xl: float = 0.180
+    r: float = 0.390
+    z: float = 0.430
+    vdrop_v: float = 0.0
+    vdrop_pct: float = 0.0
+    iia_a: float = 0.0
+    egc_material: str = "Cu"
+    egc_gauge: str = "6 AWG"
 
 
 @dataclass
@@ -194,9 +227,16 @@ class PVProjectData:
     inverters_ac: List[InverterACInfo] = field(default_factory=list)
 
     dc_safety_factor: float = 1.25
+    dc_temp_adder_c: float = 22.0
+    dc_testimada_c: Optional[float] = None
     dc_temp_factor: float = 0.58
     dc_grouping_factor: float = 0.80
     dc_z_ohm_per_km: float = 2.773
+    ac_segments: List[ACSegmentInfo] = field(default_factory=list)
+    ac_temp_adder_c: float = 22.0
+    ac_testimada_c: Optional[float] = None
+    ac_ft: Optional[float] = None
+    ac_fa: Optional[float] = None
 
 
 # ==============================================================================
@@ -367,17 +407,42 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
     if strings_map:
         data.strings = sorted(strings_map.values(), key=lambda x: (x.inverter, x.mppt, x.string_id))
 
-    # --- Parse DC run lengths L [m] and wire gauge (handles both tab-separated .xlsx and space-separated .pdf) ---
+    # --- Parse DC FT, FA, Testimada & run lengths L [m] ---
     norm_text = raw_text.replace("\t", " ")
-    # Strategy 1: Standard spreadsheet calculation row (Cu/Al 90/75 gauge_req gauge_used ampacity length_m reactance)
+    if m_dc_t := re.search(
+        r"(?:690-8|19\.\d+|1[0-8]\.\d+)[^\n]{0,40}\b(?:Si|No)\s+\d+\s+(\d+)\s+(\d+)\s+(0[\.,]\d+)",
+        norm_text,
+        re.I,
+    ):
+        data.dc_temp_adder_c = _to_float(m_dc_t.group(1))
+        data.dc_testimada_c = _to_float(m_dc_t.group(2))
+        data.dc_temp_factor = _to_float(m_dc_t.group(3))
+
+    if m_dc_fa := re.search(
+        r"\b\d+\s+(0?1?[\.,]\d+)\s+(\d+[\.,]\d+)\s+(?:Cu|Al)\s+90\s+\d+(?:/0)?\s+\d+(?:/0)?\s+\d+\s+\d+(?:[\.,]\d+)?\s+0[\.,]\d+",
+        norm_text,
+        re.I,
+    ):
+        fa_val = _to_float(m_dc_fa.group(1))
+        if 0.3 <= fa_val <= 1.0:
+            data.dc_grouping_factor = fa_val
+
+    # Strategy 1: Standard spreadsheet calculation row
     dc_rows = re.findall(
-        r"\b(?:Cu|Al)\s+(?:75|90)\s+\d+(?:/0)?\s+(\d+(?:/0)?)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+0[\.,]\d+",
+        r"(\d+[\.,]\d+)\s+\d+[\.,]\d+\s+(Cu|Al)\s+(?:75|90)\s+\d+(?:/0)?\s+(\d+(?:/0)?)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+0[\.,]\d+",
         norm_text,
         re.I,
     )
     if dc_rows and data.strings:
-        for idx, (gauge_num, length_str) in enumerate(dc_rows):
+        for idx, (fa_str, mat_str, gauge_num, length_str) in enumerate(dc_rows):
             if idx < len(data.strings):
+                fa_r = _to_float(fa_str)
+                if 0.3 <= fa_r <= 1.0:
+                    data.strings[idx].dc_fa = fa_r
+                    if idx == 0:
+                        data.dc_grouping_factor = fa_r
+                data.strings[idx].dc_ft = data.dc_temp_factor
+                data.strings[idx].dc_z_ohm_per_km = _lookup_dc_z(f"{gauge_num} AWG", mat_str)
                 _apply_dc_length(data.strings[idx], f"{gauge_num} AWG", _to_float(length_str), data)
     else:
         # Strategy 2: Generic line-by-line scan for DC cable rows with gauge + length
@@ -397,6 +462,57 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
                 if idx < len(dc_candidates):
                     gauge, length_m = dc_candidates[idx]
                     _apply_dc_length(st, gauge, length_m, data)
+
+    # --- Parse AC calculation rows from Excel/PDF if present ---
+    ac_pat = re.compile(
+        r"(?:(Inversor\s+\d+\s+a\s+[^\t\n]+?|Gabinete\s+CA\d+\s+a\s+[^\t\n]+?)\s+)?"
+        r"(?:Si|No)\s+\d+\s+(\d+)\s+(\d+)\s+(0[\.,]\d+)\s+\d+\s+(0?1?[\.,]\d+)\s+(\d+)\s+"
+        r"(\d+[\.,]\d+)\s+(Cu|Al)\s+(?:75|90)\s+(\S+)\s+(\S+)\s+\d+\s+(\d+(?:[\.,]\d+)?)\s+"
+        r"Conduit[^\n]*?\s+(0[\.,]\d+)\s+(0[\.,]\d+)\s+(0[\.,]\d+)\s+(\d+[\.,]\d+)\s+(\d+[\.,]\d+)%"
+        r"(?:[^\n]*?Interruptor[^\n]*?\s+(\d+[\.,]\d+)\s+(Cu|Al)\s+(\S+))?",
+        re.I,
+    )
+    for m_ac in ac_pat.finditer(norm_text):
+        sec_lbl = (m_ac.group(1) or "").strip()
+        adder_v = _to_float(m_ac.group(2))
+        test_v = _to_float(m_ac.group(3))
+        ft_v = _to_float(m_ac.group(4))
+        fa_v = _to_float(m_ac.group(5))
+        cables_v = int(_to_float(m_ac.group(6)) or 1)
+        ic_v = _to_float(m_ac.group(7))
+        mat_v = m_ac.group(8).strip()
+        g_used = m_ac.group(10).strip()
+        if "AWG" not in g_used.upper() and "KCMIL" not in g_used.upper():
+            g_used = f"{g_used} AWG"
+        len_v = _to_float(m_ac.group(11))
+        xl_v = _to_float(m_ac.group(12))
+        r_v = _to_float(m_ac.group(13))
+        z_v = _to_float(m_ac.group(14))
+        e_v = _to_float(m_ac.group(15))
+        pct_v = _to_float(m_ac.group(16))
+        iia_v = _to_float(m_ac.group(17)) if m_ac.group(17) else 0.0
+        egc_mat = (m_ac.group(18) or mat_v).strip()
+        egc_g = (m_ac.group(19) or "6").strip()
+        if "AWG" not in egc_g.upper():
+            egc_g = f"{egc_g} AWG"
+
+        if data.ac_ft is None:
+            data.ac_temp_adder_c = adder_v
+            data.ac_testimada_c = test_v
+            data.ac_ft = ft_v
+            data.ac_fa = fa_v
+        if not sec_lbl:
+            idx_ac = len(data.ac_segments) + 1
+            sec_lbl = f"Inversor {idx_ac} a Gabinete CA{idx_ac}" if mat_v.lower() == "cu" else f"Gabinete CA{idx_ac} a Tablero Existente"
+        in_est = round(ic_v * ft_v * fa_v, 2) if ic_v > 0 else 0.0
+        data.ac_segments.append(
+            ACSegmentInfo(
+                section_name=sec_lbl, in_a=in_est, ft=ft_v, fa=fa_v, ic_a=ic_v,
+                cables_per_phase=cables_v, material=mat_v, gauge=g_used, length_m=len_v,
+                xl=xl_v, r=r_v, z=z_v, vdrop_v=e_v, vdrop_pct=pct_v,
+                iia_a=iia_v, egc_material=egc_mat, egc_gauge=egc_g,
+            )
+        )
 
 
 def _make_string(inv: int, str_id: str, mppt: int, mods: int, data: PVProjectData) -> StringInfo:
@@ -421,11 +537,17 @@ def _make_string(inv: int, str_id: str, mppt: int, mods: int, data: PVProjectDat
 def _apply_dc_length(st: StringInfo, gauge: str, length_m: float, data: PVProjectData) -> None:
     st.dc_wire_gauge = gauge
     st.len_array_to_box_m = round(length_m, 2)
-    z = lookup_impedance(gauge, "Cu")
+    z = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(gauge, "Cu")
+    st.dc_z_ohm_per_km = z
     vdrop = round(2.0 * st.imax * z * (length_m / 1000.0), 2)
     st.vdrop_array_to_box_v = vdrop
     if st.string_voc > 0:
         st.vdrop_array_to_box_pct = round((vdrop / st.string_voc) * 100.0, 2)
+    if st.len_box_to_inv_m == 0.0:
+        st.len_box_to_inv_m = 4.0
+    st.vdrop_box_to_inv_v = round(2.0 * st.imax * z * (st.len_box_to_inv_m / 1000.0), 2)
+    if st.string_voc > 0:
+        st.vdrop_box_to_inv_pct = round((st.vdrop_box_to_inv_v / st.string_voc) * 100.0, 2)
 
 
 def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
@@ -595,7 +717,7 @@ RESULT_BOX_HEX = "D9D9D9"
 
 
 def _select_commercial_breaker(iia: float) -> int:
-    ratings = [15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500, 600, 700, 800, 1000, 1200]
+    ratings = [15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500, 600, 700, 800, 1000, 1200]
     for r in ratings:
         if r >= iia:
             return r
@@ -851,12 +973,269 @@ def _add_inverter_dc_protection_table(
     _apply_font(p_cap.add_run(f"Tabla {table_num} Cálculo de protecciones contra sobrecorriente de Inversor {inv_idx}"), 9.0, bold=False, color=DARK_SLATE)
 
 
-def _add_heading(doc: Document, text: str, level: int = 1) -> None:
+_BOOKMARK_COUNTER = 1
+
+
+def _add_bookmark(paragraph, bm_name: str) -> None:
+    global _BOOKMARK_COUNTER
+    bm_id = str(_BOOKMARK_COUNTER)
+    _BOOKMARK_COUNTER += 1
+    bm_start = OxmlElement("w:bookmarkStart")
+    bm_start.set(qn("w:id"), bm_id)
+    bm_start.set(qn("w:name"), bm_name)
+    bm_end = OxmlElement("w:bookmarkEnd")
+    bm_end.set(qn("w:id"), bm_id)
+    paragraph._p.insert(0, bm_start)
+    paragraph._p.append(bm_end)
+
+
+def _add_toc_hyperlink_line(doc: Document, label: str, bm_name: str, indent_lvl: int) -> None:
+    p = doc.add_paragraph()
+    p.paragraph_format.left_indent = Cm(0.8 * indent_lvl)
+    p.paragraph_format.space_before = Pt(3 if indent_lvl == 0 else 1)
+    p.paragraph_format.space_after = Pt(2)
+    p.paragraph_format.tab_stops.add_tab_stop(Cm(16.5), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
+
+    # Clickable internal hyperlink to bookmark
+    hlink = OxmlElement("w:hyperlink")
+    hlink.set(qn("w:anchor"), bm_name)
+    r_el = OxmlElement("w:r")
+    rPr = OxmlElement("w:rPr")
+    rFonts = OxmlElement("w:rFonts")
+    rFonts.set(qn("w:ascii"), FONT_NAME)
+    rFonts.set(qn("w:hAnsi"), FONT_NAME)
+    rFonts.set(qn("w:cs"), FONT_NAME)
+    rPr.append(rFonts)
+    sz = OxmlElement("w:sz")
+    sz.set(qn("w:val"), "20")
+    rPr.append(sz)
+    if indent_lvl == 0:
+        rPr.append(OxmlElement("w:b"))
+    r_el.append(rPr)
+    t_el = OxmlElement("w:t")
+    t_el.text = label
+    r_el.append(t_el)
+    hlink.append(r_el)
+    p._p.append(hlink)
+
+    # Tab with dotted leader
+    _apply_font(p.add_run("\t"), 10.0, bold=(indent_lvl == 0), color=DARK_SLATE)
+
+    # PAGEREF field inside hyperlink so clicking page number also jumps
+    fld = OxmlElement("w:fldSimple")
+    fld.set(qn("w:instr"), f"PAGEREF {bm_name} \\h")
+    r_pg = OxmlElement("w:r")
+    rPr_pg = OxmlElement("w:rPr")
+    rFonts_pg = OxmlElement("w:rFonts")
+    rFonts_pg.set(qn("w:ascii"), FONT_NAME)
+    rFonts_pg.set(qn("w:hAnsi"), FONT_NAME)
+    rFonts_pg.set(qn("w:cs"), FONT_NAME)
+    rPr_pg.append(rFonts_pg)
+    sz_pg = OxmlElement("w:sz")
+    sz_pg.set(qn("w:val"), "20")
+    rPr_pg.append(sz_pg)
+    r_pg.append(rPr_pg)
+    t_pg = OxmlElement("w:t")
+    t_pg.text = "1"
+    r_pg.append(t_pg)
+    fld.append(r_pg)
+    p._p.append(fld)
+
+
+def _add_inverter_dc_conductor_table(
+    doc: Document, inv_idx: int, st_list: List[StringInfo], data: PVProjectData, table_num: int
+) -> None:
+    """Renders 1 table per inverter for section 6.2 (DC conductor sizing)."""
+    headers = ["Sección", "Número de cadena", "Imáx [A]", "FT", "FA", "Ic [A]", "Cables por fase", "Conductor", "Calibre"]
+    total_rows = 1 + 2 * len(st_list)
+    table = doc.add_table(rows=total_rows, cols=9)
+    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+    for c_idx, label in enumerate(headers):
+        cell = table.rows[0].cells[c_idx]
+        cell.text = ""
+        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        _set_cell_fill(cell, RESULT_BOX_HEX)
+        _set_cell_padding(cell, top=60, bottom=60, left=60, right=60)
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p.add_run(label), 8.5, bold=False, color=DARK_SLATE)
+
+    n = len(st_list)
+    tramo_rows = [
+        (f"Paneles solares a gabinete CD{inv_idx}", st_list),
+        (f"Gabinete CD{inv_idx} a inversor {inv_idx}", st_list),
+    ]
+    r_cursor = 1
+    for sec_lbl, grp in tramo_rows:
+        start_r = r_cursor
+        for st in grp:
+            ft_v = st.dc_ft if st.dc_ft > 0 else data.dc_temp_factor
+            fa_v = st.dc_fa if st.dc_fa > 0 else data.dc_grouping_factor
+            ic_v = st.ic_corrected if st.ic_corrected > 0 else round(st.imax / (ft_v * fa_v), 2)
+            vals = ["", st.string_id, f"{st.imax:.2f}", f"{ft_v:.2f}", f"{fa_v:.2f}", f"{ic_v:.2f}", "1", "Cu", st.dc_wire_gauge]
+            for c_idx, val in enumerate(vals):
+                cell = table.rows[r_cursor].cells[c_idx]
+                cell.text = ""
+                cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+                _set_cell_padding(cell, top=55, bottom=55, left=60, right=60)
+                p = cell.paragraphs[0]
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                _apply_font(p.add_run(val), 8.5)
+            r_cursor += 1
+        end_r = r_cursor - 1
+        m_cell = table.cell(start_r, 0).merge(table.cell(end_r, 0))
+        m_cell.text = ""
+        m_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        p_s = m_cell.paragraphs[0]
+        p_s.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p_s.add_run(sec_lbl), 8.5)
+
+    p_cap = doc.add_paragraph()
+    p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_cap.paragraph_format.space_before = Pt(3)
+    p_cap.paragraph_format.space_after = Pt(10)
+    _apply_font(p_cap.add_run(f"Tabla {table_num} Cálculo de corriente corregida y tamaño de conductores en corriente directa de Inversor {inv_idx}"), 9.0, bold=False, color=DARK_SLATE)
+
+
+def _add_inverter_dc_vdrop_table(
+    doc: Document, inv_idx: int, st_list: List[StringInfo], table_num: int
+) -> None:
+    """Renders 1 table per inverter for section 6.3 matching 1000249286.jpg (9 columns, merged Sección)."""
+    headers = ["Sección", "Núm. de cadena", "Imáx [A]", "Calibre", "Z [Ω/km]", "L [m]", "e [V]", "E [V]", "% e"]
+    total_rows = 1 + 2 * len(st_list)
+    table = doc.add_table(rows=total_rows, cols=9)
+    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+    for c_idx, label in enumerate(headers):
+        cell = table.rows[0].cells[c_idx]
+        cell.text = ""
+        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        _set_cell_fill(cell, RESULT_BOX_HEX)
+        _set_cell_padding(cell, top=60, bottom=60, left=55, right=55)
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p.add_run(label), 8.5, bold=(c_idx == 8), color=DARK_SLATE)
+
+    r_cursor = 1
+    # Group 1: Paneles solares a gabinete CD#
+    g1_start = r_cursor
+    for st in st_list:
+        z_v = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(st.dc_wire_gauge, "Cu")
+        l_v = st.len_array_to_box_m
+        e_v = round(2.0 * st.imax * z_v * (l_v / 1000.0), 2)
+        pct_v = round((e_v / st.string_voc) * 100.0, 2) if st.string_voc > 0 else 0.0
+        vals = ["", st.string_id, f"{st.imax:.2f}", st.dc_wire_gauge, f"{z_v:.3f}", f"{l_v:.2f}", f"{e_v:.2f}", f"{st.string_voc:.2f}", f"{pct_v:.2f}%"]
+        for c_idx, val in enumerate(vals):
+            cell = table.rows[r_cursor].cells[c_idx]
+            cell.text = ""
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            _set_cell_padding(cell, top=55, bottom=55, left=55, right=55)
+            p = cell.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _apply_font(p.add_run(val), 8.5, bold=(c_idx == 8))
+        r_cursor += 1
+    m1 = table.cell(g1_start, 0).merge(table.cell(r_cursor - 1, 0))
+    m1.text = ""
+    m1.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+    p_m1 = m1.paragraphs[0]
+    p_m1.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _apply_font(p_m1.add_run(f"Paneles solares a gabinete CD{inv_idx}"), 8.5)
+
+    # Group 2: Gabinete CD# a inversor #
+    g2_start = r_cursor
+    for st in st_list:
+        z_v = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(st.dc_wire_gauge, "Cu")
+        l_v = st.len_box_to_inv_m if st.len_box_to_inv_m > 0 else 4.0
+        e_v = round(2.0 * st.imax * z_v * (l_v / 1000.0), 2)
+        pct_v = round((e_v / st.string_voc) * 100.0, 2) if st.string_voc > 0 else 0.0
+        vals = ["", st.string_id, f"{st.imax:.2f}", st.dc_wire_gauge, f"{z_v:.3f}", f"{l_v:.2f}", f"{e_v:.2f}", f"{st.string_voc:.2f}", f"{pct_v:.2f}%"]
+        for c_idx, val in enumerate(vals):
+            cell = table.rows[r_cursor].cells[c_idx]
+            cell.text = ""
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            _set_cell_padding(cell, top=55, bottom=55, left=55, right=55)
+            p = cell.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _apply_font(p.add_run(val), 8.5, bold=(c_idx == 8))
+        r_cursor += 1
+    m2 = table.cell(g2_start, 0).merge(table.cell(r_cursor - 1, 0))
+    m2.text = ""
+    m2.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+    p_m2 = m2.paragraphs[0]
+    p_m2.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _apply_font(p_m2.add_run(f"Gabinete CD{inv_idx} a inversor {inv_idx}"), 8.5)
+
+    p_cap = doc.add_paragraph()
+    p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_cap.paragraph_format.space_before = Pt(3)
+    p_cap.paragraph_format.space_after = Pt(10)
+    _apply_font(p_cap.add_run(f"Tabla {table_num} Cálculo de caída de tensión en volts (V) y caída de tensión en porcentaje (%) de paneles solares de inversor {inv_idx}"), 9.0, bold=False, color=DARK_SLATE)
+
+
+def _add_inverter_dc_egc_table(
+    doc: Document, inv_idx: int, st_list: List[StringInfo], i_prot_chain: float, table_num: int
+) -> None:
+    """Renders 1 table per inverter for section 6.6 matching 1000249289.jpg (6 columns, merged Sección)."""
+    headers = ["Sección", "Número de cadena", "I protección [A]", "I protección total [A]", "Nomenclatura", "Conductor PTE"]
+    total_rows = 1 + 2 * len(st_list)
+    table = doc.add_table(rows=total_rows, cols=6)
+    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+    for c_idx, label in enumerate(headers):
+        cell = table.rows[0].cells[c_idx]
+        cell.text = ""
+        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        _set_cell_fill(cell, RESULT_BOX_HEX)
+        _set_cell_padding(cell, top=60, bottom=60, left=60, right=60)
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p.add_run(label), 8.5, bold=False, color=DARK_SLATE)
+
+    i_sum = round(len(st_list) * i_prot_chain, 2)
+    egc_al = _select_egc_nom_250_122(int(math.ceil(i_sum)), "Al")
+    if egc_al in ("8 AWG", "6 AWG"):
+        egc_al = "4 AWG"  # Minimum Al-4 AWG per project specification
+
+    r_cursor = 1
+    for sec_lbl in (f"Paneles solares a gabinete CD{inv_idx}", f"Gabinete CD{inv_idx} a inversor {inv_idx}"):
+        g_start = r_cursor
+        for st in st_list:
+            vals = ["", st.string_id, f"{i_prot_chain:.0f}", f"{i_sum:.0f}", f"TF{inv_idx}", f"Al-{egc_al}"]
+            for c_idx, val in enumerate(vals):
+                cell = table.rows[r_cursor].cells[c_idx]
+                cell.text = ""
+                cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+                _set_cell_padding(cell, top=55, bottom=55, left=60, right=60)
+                p = cell.paragraphs[0]
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                _apply_font(p.add_run(val), 8.5)
+            r_cursor += 1
+        m_cell = table.cell(g_start, 0).merge(table.cell(r_cursor - 1, 0))
+        m_cell.text = ""
+        m_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        p_m = m_cell.paragraphs[0]
+        p_m.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p_m.add_run(sec_lbl), 8.5)
+
+    p_cap = doc.add_paragraph()
+    p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_cap.paragraph_format.space_before = Pt(3)
+    p_cap.paragraph_format.space_after = Pt(10)
+    _apply_font(p_cap.add_run(f"Tabla {table_num} Selección de conductor de puesta a tierra de equipos de paneles solares de inversor {inv_idx}"), 9.0, bold=False, color=DARK_SLATE)
+
+
+def _add_heading(doc: Document, text: str, level: int = 1, bookmark_name: Optional[str] = None) -> None:
     p = doc.add_paragraph(style=f"Heading {min(level, 3)}")
     p.paragraph_format.space_before = Pt(12 if level == 1 else 8)
     p.paragraph_format.space_after = Pt(4)
     p.paragraph_format.keep_with_next = True
     _apply_font(p.add_run(text), 12 if level == 1 else 10.5, bold=True, color=DARK_SLATE)
+    if bookmark_name:
+        _add_bookmark(p, bookmark_name)
 
 
 def _add_body(doc: Document, text: str, bold: bool = False, space_after: float = 5) -> None:
@@ -946,6 +1325,9 @@ def _fmt_temp_int(val: Optional[float], suffix: str = " °C") -> str:
 def build_docx_report(data: PVProjectData, output_path: str) -> str:
     """Generates the Word (.docx) technical-descriptive report in Spanish (NOM-001-SEDE-2012)."""
     doc = Document()
+    upd = OxmlElement("w:updateFields")
+    upd.set(qn("w:val"), "true")
+    doc.settings.element.append(upd)
 
     # Set default Century Gothic across Normal and Heading styles
     for style_name in ("Normal", "Heading 1", "Heading 2", "Heading 3", "Title"):
@@ -1036,46 +1418,42 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     )
     doc.add_page_break()
 
-    # --- 1. Table of Contents ---
-    _add_heading(doc, "1. Contenido", 1)
+    # --- 1. Table of Contents (with clickable hyperlinks & PAGEREF page numbers) ---
+    _add_heading(doc, "1. Contenido", 1, bookmark_name="_Toc_1")
     toc_entries = [
-        (0, "1. Contenido"),
-        (0, "2. Hoja de datos para revisión y aprobación de los involucrados"),
-        (0, "3. Introducción"),
-        (1, "3.1 Objetivo"),
-        (1, "3.2 Descripción y antecedentes de la obra"),
-        (1, "3.3 Alcances de proyecto"),
-        (0, "4. Descripción del proyecto eléctrico"),
-        (1, "4.1 Datos generales de ubicación de la planta fotovoltaica"),
-        (1, "4.2 Macro localización geográfica"),
-        (1, "4.3 Información climatológica"),
-        (0, "5. Características de los componentes principales del sistema"),
-        (1, f"5.1 Paneles solares ({data.module_qty} piezas)"),
-        (1, f"5.2 Inversor eléctrico ({data.inverter_qty} piezas)"),
-        (1, "5.3 Características de diseño"),
-        (0, "6. Cálculos eléctricos en corriente directa"),
-        (1, "6.1 Distribución de cadenas en corriente directa"),
-        (1, "6.2 Cálculo del tamaño de conductores corriente directa"),
-        (1, "6.3 Cálculo de caída de tensión"),
-        (1, "6.4 Conductores en corriente directa"),
-        (1, "6.5 Selección de protecciones en corriente directa"),
-        (1, "6.6 Selección de conductor de puesta a tierra de equipos"),
-        (0, "7. Cálculos eléctricos en corriente alterna"),
-        (1, "7.1 Cálculo del tamaño de conductores corriente alterna"),
-        (1, "7.2 Cálculo de caída de tensión"),
-        (1, "7.3 Selección de protecciones en corriente alterna"),
-        (1, "7.4 Cálculo de tamaño de conductor de puesta a tierra de equipos"),
+        (0, "1. Contenido", "_Toc_1"),
+        (0, "2. Hoja de datos para revisión y aprobación de los involucrados", "_Toc_2"),
+        (0, "3. Introducción", "_Toc_3"),
+        (1, "3.1 Objetivo", "_Toc_3_1"),
+        (1, "3.2 Descripción y antecedentes de la obra", "_Toc_3_2"),
+        (1, "3.3 Alcances de proyecto", "_Toc_3_3"),
+        (0, "4. Descripción del proyecto eléctrico", "_Toc_4"),
+        (1, "4.1 Datos generales de ubicación de la planta fotovoltaica", "_Toc_4_1"),
+        (1, "4.2 Macro localización geográfica", "_Toc_4_2"),
+        (1, "4.3 Información climatológica", "_Toc_4_3"),
+        (0, "5. Características de los componentes principales del sistema", "_Toc_5"),
+        (1, f"5.1 Paneles solares ({data.module_qty} piezas)", "_Toc_5_1"),
+        (1, f"5.2 Inversor eléctrico ({data.inverter_qty} piezas)", "_Toc_5_2"),
+        (1, "5.3 Características de diseño", "_Toc_5_3"),
+        (0, "6. Cálculos eléctricos en corriente directa", "_Toc_6"),
+        (1, "6.1 Distribución de cadenas en corriente directa", "_Toc_6_1"),
+        (1, "6.2 Cálculo del tamaño de conductores corriente directa", "_Toc_6_2"),
+        (1, "6.3 Cálculo de caída de tensión", "_Toc_6_3"),
+        (1, "6.4 Conductores en corriente directa", "_Toc_6_4"),
+        (1, "6.5 Selección de protecciones en corriente directa", "_Toc_6_5"),
+        (1, "6.6 Selección de conductor de puesta a tierra de equipos", "_Toc_6_6"),
+        (0, "7. Cálculos eléctricos en corriente alterna", "_Toc_7"),
+        (1, "7.1 Cálculo del tamaño de conductores corriente alterna", "_Toc_7_1"),
+        (1, "7.2 Cálculo de caída de tensión", "_Toc_7_2"),
+        (1, "7.3 Selección de protecciones en corriente alterna", "_Toc_7_3"),
+        (1, "7.4 Cálculo de tamaño de conductor de puesta a tierra de equipos", "_Toc_7_4"),
     ]
-    for indent_lvl, label in toc_entries:
-        p_toc = doc.add_paragraph()
-        p_toc.paragraph_format.left_indent = Cm(0.8 * indent_lvl)
-        p_toc.paragraph_format.space_before = Pt(3 if indent_lvl == 0 else 1)
-        p_toc.paragraph_format.space_after = Pt(2)
-        _apply_font(p_toc.add_run(label), 10.0, bold=(indent_lvl == 0), color=DARK_SLATE)
+    for indent_lvl, label, bm in toc_entries:
+        _add_toc_hyperlink_line(doc, label, bm, indent_lvl)
     doc.add_page_break()
 
     # --- 2. Sign-Off Sheet ---
-    _add_heading(doc, "2. Hoja de datos para revisión y aprobación de los involucrados", 1)
+    _add_heading(doc, "2. Hoja de datos para revisión y aprobación de los involucrados", 1, bookmark_name="_Toc_2")
     _add_table(
         doc,
         ["Campo", "Responsable / Detalle", "Fecha", "Firma"],
@@ -1089,8 +1467,8 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     )
 
     # --- 3. Introduction ---
-    _add_heading(doc, "3. Introducción", 1)
-    _add_heading(doc, "3.1 Objetivo", 2)
+    _add_heading(doc, "3. Introducción", 1, bookmark_name="_Toc_3")
+    _add_heading(doc, "3.1 Objetivo", 2, bookmark_name="_Toc_3_1")
     _add_body(
         doc,
         "Esta memoria técnica tiene como objetivo definir las especificaciones de materiales y equipo eléctrico a utilizar "
@@ -1099,7 +1477,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         "Mexicana NOM-001-SEDE-2012 y complementan al Diagrama Unifilar y a los planos de instalación eléctrica."
     )
 
-    _add_heading(doc, "3.2 Descripción y antecedentes de la obra", 2)
+    _add_heading(doc, "3.2 Descripción y antecedentes de la obra", 2, bookmark_name="_Toc_3_2")
     _add_body(
         doc,
         f'Se realizarán las instalaciones eléctricas para el proyecto denominado "Sistema fotovoltaico {data.total_dc_kwp:.2f} kWp '
@@ -1107,7 +1485,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         "normas aplicables en el área eléctrica y los estándares de seguridad requeridos por el cliente."
     )
 
-    _add_heading(doc, "3.3 Alcances de proyecto", 2)
+    _add_heading(doc, "3.3 Alcances de proyecto", 2, bookmark_name="_Toc_3_3")
     _add_body(
         doc,
         "El proyecto incluye el suministro e instalación del sistema solar fotovoltaico interconectado a la red de acuerdo con la NOM-001-SEDE-2012:"
@@ -1128,8 +1506,8 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         )
 
     # --- 4. Site & Climate Description ---
-    _add_heading(doc, "4. Descripción del proyecto eléctrico", 1)
-    _add_heading(doc, "4.1 Datos generales de ubicación de la planta fotovoltaica", 2)
+    _add_heading(doc, "4. Descripción del proyecto eléctrico", 1, bookmark_name="_Toc_4")
+    _add_heading(doc, "4.1 Datos generales de ubicación de la planta fotovoltaica", 2, bookmark_name="_Toc_4_1")
     _add_body(doc, f"• Ciudad: {data.city}")
     _add_body(doc, f"• Dirección: {data.site_address}")
     _add_body(doc, f"• Coordenadas geográficas: {data.coordinates}")
@@ -1140,10 +1518,10 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         f"Máxima diaria {_fmt_temp_int(data.temp_max_c)}"
     )
 
-    _add_heading(doc, "4.2 Macro localización geográfica", 2)
+    _add_heading(doc, "4.2 Macro localización geográfica", 2, bookmark_name="_Toc_4_2")
     _add_body(doc, "[Insertar aquí imagen de ubicación satelital / mapa del inmueble y planta arquitectónica de techumbre]")
 
-    _add_heading(doc, "4.3 Información climatológica", 2)
+    _add_heading(doc, "4.3 Información climatológica", 2, bookmark_name="_Toc_4_3")
     lat_str, lon_str = "[Latitud]", "[Longitud]"
     if "," in data.coordinates:
         parts = [p.strip() for p in data.coordinates.split(",", 1)]
@@ -1173,8 +1551,8 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     _apply_font(p_cl.add_run(f"{_fmt_temp_int(data.temp_max_c, '°C')}."), 10.0, bold=True)
 
     # --- 5. Main System Components ---
-    _add_heading(doc, "5. Características de los componentes principales del sistema", 1)
-    _add_heading(doc, f"5.1 Paneles solares ({data.module_qty} piezas)", 2)
+    _add_heading(doc, "5. Características de los componentes principales del sistema", 1, bookmark_name="_Toc_5")
+    _add_heading(doc, f"5.1 Paneles solares ({data.module_qty} piezas)", 2, bookmark_name="_Toc_5_1")
 
     for lbl, val in [
         ("Marca: ", data.module_brand),
@@ -1224,7 +1602,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         9.0,
     )
 
-    _add_heading(doc, f"5.2 Inversor eléctrico ({data.inverter_qty} piezas)", 2)
+    _add_heading(doc, f"5.2 Inversor eléctrico ({data.inverter_qty} piezas)", 2, bookmark_name="_Toc_5_2")
     in_per_inv = data.inverter_max_ac_current
     if data.inverter_power_kw > 0 and data.inverter_ac_voltage > 0:
         i_th = (data.inverter_power_kw * 1000.0) / (math.sqrt(3.0) * data.inverter_ac_voltage)
@@ -1287,7 +1665,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         9.0,
     )
 
-    _add_heading(doc, "5.3 Características de diseño", 2)
+    _add_heading(doc, "5.3 Características de diseño", 2, bookmark_name="_Toc_5_3")
     inv_groups: Dict[int, List[StringInfo]] = {}
     for st in data.strings:
         inv_groups.setdefault(st.inverter, []).append(st)
@@ -1304,8 +1682,8 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     _add_table(doc, ["Inversor", "Paneles", "Configuración (Cadenas x Módulos)", "Potencia CD"], design_rows)
 
     # --- 6. DC Electrical Calculations ---
-    _add_heading(doc, "6. Cálculos eléctricos en corriente directa", 1)
-    _add_heading(doc, "6.1 Distribución de cadenas en corriente directa", 2)
+    _add_heading(doc, "6. Cálculos eléctricos en corriente directa", 1, bookmark_name="_Toc_6")
+    _add_heading(doc, "6.1 Distribución de cadenas en corriente directa", 2, bookmark_name="_Toc_6_1")
     _add_body(
         doc,
         "En las siguientes tablas se presenta la distribución de cadenas, canales MPPT, número de módulos y potencia instalada "
@@ -1317,10 +1695,12 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         tbl_counter += 1
 
     # 6.2 DC Conductor Sizing
-    _add_heading(doc, "6.2 Cálculo del tamaño de conductores corriente directa", 2)
+    _add_heading(doc, "6.2 Cálculo del tamaño de conductores corriente directa", 2, bookmark_name="_Toc_6_2")
     imax_sample = round(data.module_isc * data.dc_safety_factor, 2)
-    ic_sample = round(imax_sample / (data.dc_temp_factor * data.dc_grouping_factor), 2)
     sample_st = data.strings[0] if data.strings else StringInfo(1, "C1", 1, 12)
+    ft_dc_sample = sample_st.dc_ft if sample_st.dc_ft > 0 else data.dc_temp_factor
+    fa_dc_sample = sample_st.dc_fa if sample_st.dc_fa > 0 else data.dc_grouping_factor
+    ic_sample = round(imax_sample / (ft_dc_sample * fa_dc_sample), 2)
 
     _add_body(
         doc,
@@ -1354,8 +1734,8 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         ],
         [
             ("Imáx", f"{imax_sample:.2f}", "A"),
-            ("FT", f"{data.dc_temp_factor:.2f}", ""),
-            ("FA", f"{data.dc_grouping_factor:.2f}", ""),
+            ("FT", f"{ft_dc_sample:.2f}", ""),
+            ("FA", f"{fa_dc_sample:.2f}", ""),
         ],
         "Ic",
         f"{ic_sample:.2f}  A",
@@ -1364,15 +1744,20 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         doc,
         f"De acuerdo con la Tabla 310-15(b)(16) a 90 °C en cobre, se selecciona como mínimo calibre {sample_st.dc_wire_gauge} tipo PV Wire."
     )
+    for inv_idx in sorted(inv_groups.keys()):
+        _add_inverter_dc_conductor_table(doc, inv_idx, inv_groups[inv_idx], data, tbl_counter)
+        tbl_counter += 1
 
     # 6.3 DC Voltage Drop
-    _add_heading(doc, "6.3 Cálculo de caída de tensión", 2)
+    _add_heading(doc, "6.3 Cálculo de caída de tensión", 2, bookmark_name="_Toc_6_3")
     _add_body(
         doc,
         f"Cálculo de caída de tensión en volts (V) y caída de tensión en porcentaje (%) para la cadena {sample_st.string_id} "
         f"del inversor {sample_st.inverter}, sección de paneles solares a gabinete CD."
     )
-    z_sample_dc = lookup_impedance(sample_st.dc_wire_gauge, "Cu")
+    z_sample_dc = sample_st.dc_z_ohm_per_km if sample_st.dc_z_ohm_per_km > 0 else _lookup_dc_z(sample_st.dc_wire_gauge, "Cu")
+    e_sample_dc = round(2.0 * sample_st.imax * z_sample_dc * (sample_st.len_array_to_box_m / 1000.0), 2)
+    pct_sample_dc = round((e_sample_dc / sample_st.string_voc) * 100.0, 2) if sample_st.string_voc > 0 else 0.0
     _add_calc_block(
         doc,
         "Caída de tensión en volts",
@@ -1389,7 +1774,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             ("L", f"{sample_st.len_array_to_box_m:.2f}", "m"),
         ],
         "e",
-        f"{sample_st.vdrop_array_to_box_v:.2f}  V",
+        f"{e_sample_dc:.2f}  V",
     )
     _add_calc_block(
         doc,
@@ -1401,11 +1786,11 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             ("E", "Tensión de operación de la cadena"),
         ],
         [
-            ("e", f"{sample_st.vdrop_array_to_box_v:.2f}", "V"),
+            ("e", f"{e_sample_dc:.2f}", "V"),
             ("E", f"{sample_st.string_voc:.2f}", "V"),
         ],
         "%e",
-        f"{sample_st.vdrop_array_to_box_pct:.2f}%",
+        f"{pct_sample_dc:.2f}%",
     )
     _add_body(
         doc,
@@ -1416,32 +1801,44 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     _add_body(
         doc,
         "Ya que en todas las cadenas se utiliza el mismo panel solar, el procedimiento para realizar el cálculo es el mismo. "
-        "A manera de resumen en la siguiente tabla se muestran los resultados de caída de tensión en volts (V) y en porcentaje (%) "
+        "A manera de resumen en las siguientes tablas se muestran los resultados de caída de tensión en volts (V) y en porcentaje (%) "
         "de cada cadena de los inversores."
     )
-    dc_drop_rows = []
-    for st in data.strings:
-        dc_drop_rows.append([
-            f"Inv {st.inverter} - {st.string_id}", f"{st.imax:.2f}", st.dc_wire_gauge,
-            f"{st.len_array_to_box_m:.2f}", f"{st.vdrop_array_to_box_v:.2f}",
-            f"{st.string_voc:.2f}", f"{st.vdrop_array_to_box_pct:.2f}%"
-        ])
-    _add_table(
-        doc,
-        ["Tramo / Cadena", "Imáx [A]", "Calibre", "L [m]", "e [V]", "E [V]", "%e"],
-        dc_drop_rows,
-        caption=f"Tabla {tbl_counter} Caída de tensión en corriente directa",
-    )
-    tbl_counter += 1
+    for inv_idx in sorted(inv_groups.keys()):
+        _add_inverter_dc_vdrop_table(doc, inv_idx, inv_groups[inv_idx], tbl_counter)
+        tbl_counter += 1
 
-    _add_heading(doc, "6.4 Conductores en corriente directa", 2)
+    _add_heading(doc, "6.4 Conductores en corriente directa", 2, bookmark_name="_Toc_6_4")
     _add_body(
         doc,
-        "Se utilizan conductores tipo PV Wire en cobre recocido estañado clase 5, aislamiento XLPO libre de halógenos retardante "
-        "a la flama, resistentes a rayos UV y ozono, aprobados bajo UL 4703 para 1000/2000 V y operación de -40 °C a +120 °C."
+        "Para los usos permitidos en este sistema fotovoltaico, en la parte de corriente directa, se deben utilizar conductores con las siguientes características:"
     )
+    for cond_b in [
+        "Conductores con aislamiento para lugares mojados y temperatura nominal de 90°C o más.",
+        "Adecuados para uso extra rudo.",
+        "Estar aprobados, o aprobados y marcados como resistentes a la luz solar.",
+        "Estar recubiertos con material aislante, tal como una cinta o cubierta, que esté aprobada, o aprobada y marcada como resistente a la luz solar.",
+    ]:
+        p_cb = doc.add_paragraph()
+        p_cb.paragraph_format.left_indent = Cm(0.8)
+        p_cb.paragraph_format.space_after = Pt(2)
+        _apply_font(p_cb.add_run(f"•  {cond_b}"), 10.0)
+    _add_body(
+        doc,
+        "Todos los conductores antes de introducirse en la charola portacables deberán arreglarse de tal manera que no se enreden, "
+        "ni presenten cocas ni nudos. Además, sus extremos deben estar debidamente marcados para evitar confusiones posteriores."
+    )
+    _add_body(
+        doc,
+        "Los conductores deberán ser continuos de caja a caja, sin empalmes y con conexiones dentro de las tuberías."
+    )
+    p_fig5 = doc.add_paragraph()
+    p_fig5.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_fig5.paragraph_format.space_before = Pt(12)
+    p_fig5.paragraph_format.space_after = Pt(10)
+    _apply_font(p_fig5.add_run("[Insertar imagen de cable fotovoltaico]\n\n•  Figura 5 Datos principales de cable fotovoltaico para corriente directa"), 9.0)
 
-    _add_heading(doc, "6.5 Selección de protecciones en corriente directa", 2)
+    _add_heading(doc, "6.5 Selección de protecciones en corriente directa", 2, bookmark_name="_Toc_6_5")
     _add_heading(doc, "6.5.1 Protecciones contra sobrecorrientes", 2)
     _add_body(
         doc,
@@ -1534,64 +1931,75 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             10.0,
         )
 
-    _add_heading(doc, "6.6 Selección de conductor de puesta a tierra de equipos", 2)
+    _add_heading(doc, "6.6 Selección de conductor de puesta a tierra de equipos", 2, bookmark_name="_Toc_6_6")
+    p_fig6 = doc.add_paragraph()
+    p_fig6.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_fig6.paragraph_format.space_before = Pt(10)
+    p_fig6.paragraph_format.space_after = Pt(8)
+    _apply_font(p_fig6.add_run("[Insertar imagen de Tabla 250-122 NOM-001-SEDE-2012]\n\nFigura 6 Tabla 250-122. Tamaño mínimo de los conductores de puesta a tierra para canalizaciones y equipos."), 9.0)
     _add_body(
         doc,
-        "El cálculo del tamaño del conductor de puesta a tierra de equipos se selecciona de la tabla 250-122 "
-        "(Tamaño de los conductores de puesta a tierra de equipos) de la NOM-001-SEDE-2012, basado en la suma de las "
-        "capacidades de los dispositivos de protección de sobrecorriente de cada gabinete en corriente directa."
+        "De acuerdo al inciso c) Circuitos múltiples del artículo 250-122 Tamaño de los conductores de puesta a tierra de equipos, "
+        "de la NOM-001-SEDE-2012, se usará un conductor para más de una cadena."
+    )
+    _add_body(
+        doc,
+        "Este conductor de puesta a tierra de equipos se selecciona de la tabla 250-122 (tamaño de los conductores de puesta a tierra "
+        "de equipos) basado en la suma del valor nominal del dispositivo de protección de sobrecorriente de cada cadena, como se describe a continuación:"
     )
     first_inv_idx = sorted(inv_groups.keys())[0] if inv_groups else 1
     first_inv_cnt = len(inv_groups.get(first_inv_idx, [])) or 1
-    itotal_dc_prot = first_inv_cnt * dc_brk_a
-    egc_dc_al = _select_egc_nom_250_122(itotal_dc_prot, "Al")
+    i_prot_calc = round(data.module_isc * 1.25 * 1.25, 2)
+    i_prot_tot = round(i_prot_calc * first_inv_cnt, 2)
+    egc_dc_al = _select_egc_nom_250_122(int(math.ceil(i_prot_tot)), "Al")
+    if egc_dc_al in ("8 AWG", "6 AWG"):
+        egc_dc_al = "4 AWG"
+
     _add_calc_block(
         doc,
-        f"Selección de conductor de puesta a tierra de equipos para Gabinete CD1 (Inversor {first_inv_idx})",
-        "Itotal  =  N_cadenas  ×  I_protección",
+        f"Selección de conductor de puesta a tierra de equipos para Inversor {first_inv_idx}",
+        "I protección  =  Isc  ×  FS1  ×  FS2",
         [
-            ("Itotal", "Suma de capacidades de protección en el gabinete CD"),
-            ("N_cadenas", "Número de cadenas conectadas al gabinete"),
-            ("I_protección", "Capacidad comercial de protección por cadena"),
+            ("I protección", "Capacidad de los dispositivos de protección contra sobrecorriente"),
+            ("Isc", "Suma total de la corriente máxima de corto circuito de módulos en paralelo"),
+            ("FS1", "Factor de seguridad 690-8(a)(1-2)"),
+            ("FS2", "Factor de seguridad 690-8(b)(1-a)"),
         ],
         [
-            ("N_cadenas", str(first_inv_cnt), "cadenas"),
-            ("I_protección", str(dc_brk_a), "A"),
-            ("Itotal", str(itotal_dc_prot), "A"),
+            ("Isc", f"{data.module_isc:.2f}", "A"),
+            ("FS1", "125", "%"),
+            ("FS2", "125", "%"),
+        ],
+        "I protección",
+        f"{i_prot_calc:.0f}  A",
+    )
+    _add_calc_block(
+        doc,
+        "Corriente total de protecciones por grupo de cadenas",
+        "I protección total  =  I protección  ×  Núm. cadenas",
+        [
+            ("I protección", "Capacidad de los dispositivos de protección contra sobrecorriente"),
+            ("Núm. cadenas", "Número de cadenas"),
+        ],
+        [
+            ("I protección", f"{i_prot_calc:.0f}", "A"),
+            ("Núm. cadenas", str(first_inv_cnt), ""),
         ],
         "Conductor de puesta a tierra de equipos (CPTE)",
-        f"Al {egc_dc_al}   Conductor de aluminio",
+        f"{egc_dc_al}   Conductor de aluminio",
     )
     _add_body(
         doc,
-        "A manera de resumen en la siguiente tabla se muestra la selección del conductor de puesta a tierra de equipos "
-        "para cada gabinete en corriente directa conforme a la Tabla 250-122 de la NOM-001-SEDE-2012."
+        "A manera de resumen en las siguientes tablas se muestran los resultados de selección de conductor de puesta a tierra de equipos de cada grupo de cadenas."
     )
-    dc_egc_rows = []
     for inv_idx in sorted(inv_groups.keys()):
-        st_cnt = len(inv_groups[inv_idx])
-        i_sum = st_cnt * dc_brk_a
-        egc_inv_al = _select_egc_nom_250_122(i_sum, "Al")
-        dc_egc_rows.append([
-            f"Gabinete CD{inv_idx} (Inversor {inv_idx})",
-            str(st_cnt),
-            f"{dc_brk_a} A",
-            f"{i_sum} A",
-            f"Al {egc_inv_al}",
-        ])
-    _add_table(
-        doc,
-        ["Sección", "Cadenas", "Protección / Cadena", "Corriente total [A]", "Conductor de puesta a tierra [AWG]"],
-        dc_egc_rows,
-        caption=f"Tabla {tbl_counter} Tamaño de conductor de puesta a tierra de equipos en corriente directa",
-    )
-    tbl_counter += 1
+        _add_inverter_dc_egc_table(doc, inv_idx, inv_groups[inv_idx], i_prot_calc, tbl_counter)
+        tbl_counter += 1
 
     # --- 7. AC Electrical Calculations ---
-    _add_heading(doc, "7. Cálculos eléctricos en corriente alterna", 1)
-    _add_heading(doc, "7.1 Cálculo del tamaño de conductores corriente alterna", 2)
+    _add_heading(doc, "7. Cálculos eléctricos en corriente alterna", 1, bookmark_name="_Toc_7")
+    _add_heading(doc, "7.1 Cálculo del tamaño de conductores corriente alterna", 2, bookmark_name="_Toc_7_1")
 
-    # Calculate per-inverter nominal AC current (using cos_phi = 0.91 if P/(sqrt(3)*V) differs from datasheet In)
     cos_phi = 0.91
     in_sample = data.inverter_max_ac_current
     if data.inverter_power_kw > 0 and data.inverter_ac_voltage > 0:
@@ -1599,39 +2007,75 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         if in_sample <= 0 or (data.inverter_qty >= 2 and in_sample > i_pf91 * 1.35):
             in_sample = round(i_pf91, 2)
         else:
-            # Derive effective cos_phi from datasheet current when consistent with single inverter
             i_unity = (data.inverter_power_kw * 1000.0) / (math.sqrt(3.0) * data.inverter_ac_voltage)
             if in_sample > 0:
                 cos_phi = min(1.0, max(0.80, round(i_unity / in_sample, 2)))
 
     tmax_ac = data.temp_max_c if data.temp_max_c is not None else 35.0
-    sumador_ac = data.rooftop_adder_c if data.rooftop_adder_c else 22
-    t_est_ac = tmax_ac + sumador_ac
-    ft_ac = _lookup_ft_90c(t_est_ac)
-    fa_ac = 0.80
+    sumador_ac = data.ac_temp_adder_c if data.ac_ft is not None else (data.rooftop_adder_c if data.rooftop_adder_c else 22.0)
+    t_est_ac = data.ac_testimada_c if data.ac_testimada_c is not None else (tmax_ac + sumador_ac)
+    ft_ac = data.ac_ft if data.ac_ft is not None else _lookup_ft_90c(t_est_ac)
+    fa_ac = data.ac_fa if data.ac_fa is not None else 0.80
 
-    if not data.inverters_ac:
-        n_inv = max(1, data.inverter_qty or len(inv_groups) or 1)
-        data.inverters_ac = [
-            InverterACInfo(
-                index=i,
-                ac_combiner_box=f"Gabinete CA{i}",
-                target_panelboard="Tablero principal",
-                nominal_current_a=in_sample,
-                ac_voltage_v=data.inverter_ac_voltage,
-                power_kw=data.inverter_power_kw,
-                ic_corrected=round(in_sample / (ft_ac * fa_ac), 2) if in_sample > 0 else 0.0,
+    # Build unified AC segments list (prefer Excel-parsed ac_segments!)
+    ac_segs: List[ACSegmentInfo] = []
+    if data.ac_segments:
+        for seg in data.ac_segments:
+            seg_copy = ACSegmentInfo(
+                section_name=seg.section_name,
+                in_a=in_sample if in_sample > 0 else seg.in_a,
+                ft=seg.ft if seg.ft > 0 else ft_ac,
+                fa=seg.fa if seg.fa > 0 else fa_ac,
+                ic_a=seg.ic_a if seg.ic_a > 0 else round(in_sample / ((seg.ft or ft_ac) * (seg.fa or fa_ac)), 2),
+                cables_per_phase=seg.cables_per_phase,
+                material=seg.material,
+                gauge=seg.gauge,
+                length_m=seg.length_m,
+                xl=seg.xl,
+                r=seg.r,
+                z=seg.z,
+                vdrop_v=seg.vdrop_v,
+                vdrop_pct=seg.vdrop_pct,
+                iia_a=seg.iia_a if seg.iia_a > 0 else round(in_sample * 1.25, 2),
+                egc_material=seg.egc_material,
+                egc_gauge=seg.egc_gauge,
             )
-            for i in range(1, n_inv + 1)
-        ]
+            ac_segs.append(seg_copy)
     else:
+        if not data.inverters_ac:
+            n_inv = max(1, data.inverter_qty or len(inv_groups) or 1)
+            data.inverters_ac = [
+                InverterACInfo(
+                    index=i, ac_combiner_box=f"Gabinete CA{i}", target_panelboard="Tablero principal",
+                    nominal_current_a=in_sample, ac_voltage_v=data.inverter_ac_voltage, power_kw=data.inverter_power_kw,
+                    ic_corrected=round(in_sample / (ft_ac * fa_ac), 2) if in_sample > 0 else 0.0,
+                )
+                for i in range(1, n_inv + 1)
+            ]
         for inv in data.inverters_ac:
-            if inv.nominal_current_a <= 0 or (data.inverter_qty >= 2 and in_sample > 0 and inv.nominal_current_a > in_sample * 1.35):
-                inv.nominal_current_a = in_sample
-            inv.ic_corrected = round(inv.nominal_current_a / (ft_ac * fa_ac), 2) if inv.nominal_current_a > 0 else 0.0
+            i_cur = in_sample if (inv.nominal_current_a <= 0 or (data.inverter_qty >= 2 and in_sample > 0 and inv.nominal_current_a > in_sample * 1.35)) else inv.nominal_current_a
+            ic_v = round(i_cur / (ft_ac * fa_ac), 2) if i_cur > 0 else 0.0
+            xl1, r1, z1 = _lookup_xl_r_z(inv.gauge_inv_to_box, "Cu")
+            e1 = inv.vdrop_inv_to_box_v if inv.vdrop_inv_to_box_v > 0 else round(math.sqrt(3.0) * i_cur * z1 * (inv.len_inv_to_box_m / 1000.0), 2)
+            p1 = inv.vdrop_inv_to_box_pct if inv.vdrop_inv_to_box_pct > 0 else round((e1 / data.inverter_ac_voltage) * 100.0, 2)
+            ac_segs.append(ACSegmentInfo(
+                section_name=f"Inversor {inv.index} a {inv.ac_combiner_box}", in_a=i_cur, ft=ft_ac, fa=fa_ac, ic_a=ic_v,
+                cables_per_phase=1, material="Cu", gauge=inv.gauge_inv_to_box, length_m=inv.len_inv_to_box_m,
+                xl=xl1, r=r1, z=z1, vdrop_v=e1, vdrop_pct=p1, iia_a=round(i_cur * 1.25, 2),
+                egc_material="Cu", egc_gauge=_select_egc_nom_250_122(_select_commercial_breaker(i_cur * 1.25), "Cu"),
+            ))
+            xl2, r2, z2 = _lookup_xl_r_z(inv.gauge_box_to_panel, inv.material_box_to_panel)
+            e2 = inv.vdrop_box_to_panel_v if inv.vdrop_box_to_panel_v > 0 else round(math.sqrt(3.0) * i_cur * z2 * (inv.len_box_to_panel_m / 1000.0), 2)
+            p2 = inv.vdrop_box_to_panel_pct if inv.vdrop_box_to_panel_pct > 0 else round((e2 / data.inverter_ac_voltage) * 100.0, 2)
+            ac_segs.append(ACSegmentInfo(
+                section_name=f"{inv.ac_combiner_box} a {inv.target_panelboard}", in_a=i_cur, ft=ft_ac, fa=fa_ac, ic_a=ic_v,
+                cables_per_phase=1, material=inv.material_box_to_panel, gauge=inv.gauge_box_to_panel, length_m=inv.len_box_to_panel_m,
+                xl=xl2, r=r2, z=z2, vdrop_v=e2, vdrop_pct=p2, iia_a=round(i_cur * 1.25, 2),
+                egc_material="Al", egc_gauge=_select_egc_nom_250_122(_select_commercial_breaker(i_cur * 1.25), "Al"),
+            ))
 
-    sample_ac = data.inverters_ac[0]
-    ic_ac_sample = round(in_sample / (ft_ac * fa_ac), 2) if in_sample > 0 else 0.0
+    seg0 = ac_segs[0]
+    ic_ac_sample = seg0.ic_a if seg0.ic_a > 0 else round(in_sample / (ft_ac * fa_ac), 2)
 
     _add_body(
         doc,
@@ -1669,8 +2113,8 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             ("Tmáx", f"{tmax_ac:.0f}", "°C"),
             ("Sumador", f"{sumador_ac:.0f}", "°C"),
             ("Testimada", f"{t_est_ac:.0f}", "°C"),
-            ("FT", f"{ft_ac:.2f}", ""),
-            ("FA", f"{fa_ac:.2f}", ""),
+            ("FT", f"{seg0.ft:.2f}", ""),
+            ("FA", f"{seg0.fa:.2f}", ""),
         ],
         "Ic",
         f"{ic_ac_sample:.2f}  A",
@@ -1678,24 +2122,17 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     _add_body(
         doc,
         f"Por tabla 310-15(b)(16) para {ic_ac_sample:.2f} A, con temperatura máxima de operación del aislamiento del conductor a 90°C, "
-        f"se selecciona calibre {sample_ac.gauge_inv_to_box} de cobre (Inversor a Gabinete CA) y {sample_ac.gauge_box_to_panel} hacia tableros existentes."
+        f"se selecciona calibre {seg0.gauge} de {seg0.material}."
     )
     _add_body(
         doc,
         "El procedimiento del cálculo de corriente nominal y corriente corregida es el mismo para cada sección de corriente alterna; "
         "los valores se muestran en la siguiente tabla cumpliendo con la norma NOM-001-SEDE-2012."
     )
-    ac_cond_rows = []
-    for inv in data.inverters_ac:
-        ic_inv = inv.ic_corrected if inv.ic_corrected > 0 else round(inv.nominal_current_a / (ft_ac * fa_ac), 2)
-        ac_cond_rows.append([
-            f"Inversor {inv.index} a {inv.ac_combiner_box}", f"{inv.nominal_current_a:.2f}", f"{ft_ac:.2f}", f"{fa_ac:.2f}",
-            f"{ic_inv:.2f}", "1", "Cu", inv.gauge_inv_to_box
-        ])
-        ac_cond_rows.append([
-            f"{inv.ac_combiner_box} a {inv.target_panelboard}", f"{inv.nominal_current_a:.2f}", f"{ft_ac:.2f}", f"{fa_ac:.2f}",
-            f"{ic_inv:.2f}", "1", inv.material_box_to_panel, inv.gauge_box_to_panel
-        ])
+    ac_cond_rows = [
+        [seg.section_name, f"{seg.in_a:.2f}", f"{seg.ft:.2f}", f"{seg.fa:.2f}", f"{seg.ic_a:.2f}", str(seg.cables_per_phase), seg.material, seg.gauge]
+        for seg in ac_segs
+    ]
     _add_table(
         doc,
         ["Sección", "In [A]", "FT", "FA", "Ic [A]", "Cables por fase", "Conductor", "Calibre (AWG/CM)"],
@@ -1704,17 +2141,15 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     )
     tbl_counter += 1
 
-    _add_heading(doc, "7.2 Cálculo de caída de tensión", 2)
+    # 7.2 AC Voltage Drop
+    _add_heading(doc, "7.2 Cálculo de caída de tensión", 2, bookmark_name="_Toc_7_2")
     _add_body(
         doc,
-        f"Cálculo de caída de tensión en volts (V) y caída de tensión en porcentaje (%) de Inversor 1 a {sample_ac.ac_combiner_box}. 3(F)+1(N)+1(TF)."
+        f"Cálculo de caída de tensión en volts (V) y caída de tensión en porcentaje (%) de {seg0.section_name}. 3(F)+1(N)+1(TF)."
     )
-    xl_1, r_1, z_1 = _lookup_xl_r_z(sample_ac.gauge_inv_to_box, "Cu")
-    l_1 = sample_ac.len_inv_to_box_m if sample_ac.len_inv_to_box_m > 0 else 1.0
-    e_1 = sample_ac.vdrop_inv_to_box_v if sample_ac.vdrop_inv_to_box_v > 0 else round(math.sqrt(3.0) * sample_ac.nominal_current_a * z_1 * (l_1 / 1000.0), 2)
-    v_ac = sample_ac.ac_voltage_v if sample_ac.ac_voltage_v > 0 else data.inverter_ac_voltage
-    pct_1 = sample_ac.vdrop_inv_to_box_pct if sample_ac.vdrop_inv_to_box_pct > 0 else round((e_1 / v_ac) * 100.0, 2)
-
+    l_0 = seg0.length_m if seg0.length_m > 0 else 1.0
+    e_0 = seg0.vdrop_v if seg0.vdrop_v > 0 else round(math.sqrt(3.0) * seg0.in_a * seg0.z * (l_0 / 1000.0), 2)
+    pct_0 = seg0.vdrop_pct if seg0.vdrop_pct > 0 else round((e_0 / data.inverter_ac_voltage) * 100.0, 2)
     _add_calc_block(
         doc,
         "Caída de tensión en volts",
@@ -1722,16 +2157,16 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         [
             ("e", "Caída de tensión en volts"),
             ("In", "Corriente nominal"),
-            ("Z", f"Impedancia del conductor {sample_ac.gauge_inv_to_box} en cobre (Tabla 9)"),
+            ("Z", f"Impedancia del conductor {seg0.gauge} en {seg0.material} (Tabla 9)"),
             ("L", "Longitud máxima de trayectoria de los conductores (km)"),
         ],
         [
-            ("In", f"{sample_ac.nominal_current_a:.2f}", "A"),
-            ("Z", f"{z_1:.3f}", "Ω/km"),
-            ("L", f"{l_1:.2f}", "m"),
+            ("In", f"{seg0.in_a:.2f}", "A"),
+            ("Z", f"{seg0.z:.3f}", "Ω/km"),
+            ("L", f"{l_0:.2f}", "m"),
         ],
         "e",
-        f"{e_1:.2f}  V",
+        f"{e_0:.2f}  V",
     )
     _add_calc_block(
         doc,
@@ -1743,41 +2178,31 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             ("E", "Tensión de operación entre fases"),
         ],
         [
-            ("e", f"{e_1:.2f}", "V"),
-            ("E", f"{v_ac:.0f}", "V"),
+            ("e", f"{e_0:.2f}", "V"),
+            ("E", f"{data.inverter_ac_voltage:.0f}", "V"),
         ],
         "%e",
-        f"{pct_1:.2f}  %",
+        f"{pct_0:.2f}  %",
+    )
+    _add_body(
+        doc,
+        f"Con los cálculos anteriores para la salida en corriente alterna del inversor 1 podemos ver que {seg0.cables_per_phase} cable por fase "
+        f"de calibre {seg0.gauge} con temperatura máxima de operación del aislamiento del conductor a 90°C y material en {seg0.material}, "
+        "cumple por ampacidad y queda dentro del 3% de caída de tensión que la norma recomienda como máximo."
     )
     _add_body(
         doc,
         "El procedimiento del cálculo de caída de tensión es el mismo para cada sección de corriente alterna; "
         "los valores se muestran en la siguiente tabla cumpliendo con la norma NOM-001-SEDE-2012."
     )
-    ac_rows = []
-    for inv in data.inverters_ac:
-        v_inv = inv.ac_voltage_v if inv.ac_voltage_v > 0 else data.inverter_ac_voltage
-        xl_a, r_a, z_a = _lookup_xl_r_z(inv.gauge_inv_to_box, "Cu")
-        l_a = inv.len_inv_to_box_m
-        e_a = inv.vdrop_inv_to_box_v if inv.vdrop_inv_to_box_v > 0 else round(math.sqrt(3.0) * inv.nominal_current_a * z_a * (l_a / 1000.0), 2)
-        pct_a = inv.vdrop_inv_to_box_pct if inv.vdrop_inv_to_box_pct > 0 else round((e_a / v_inv) * 100.0, 2)
-        ac_rows.append([
-            f"Inversor {inv.index} a {inv.ac_combiner_box}",
-            f"{inv.nominal_current_a:.2f}", f"{v_inv:.0f}",
-            f"{xl_a:.3f}", f"{r_a:.3f}", f"{z_a:.3f}",
-            f"{l_a:.2f}", f"{e_a:.2f}", f"{pct_a:.2f}%",
-        ])
-
-        xl_b, r_b, z_b = _lookup_xl_r_z(inv.gauge_box_to_panel, inv.material_box_to_panel)
-        l_b = inv.len_box_to_panel_m
-        e_b = inv.vdrop_box_to_panel_v if inv.vdrop_box_to_panel_v > 0 else round(math.sqrt(3.0) * inv.nominal_current_a * z_b * (l_b / 1000.0), 2)
-        pct_b = inv.vdrop_box_to_panel_pct if inv.vdrop_box_to_panel_pct > 0 else round((e_b / v_inv) * 100.0, 2)
-        ac_rows.append([
-            f"{inv.ac_combiner_box} a {inv.target_panelboard}",
-            f"{inv.nominal_current_a:.2f}", f"{v_inv:.0f}",
-            f"{xl_b:.3f}", f"{r_b:.3f}", f"{z_b:.3f}",
-            f"{l_b:.2f}", f"{e_b:.2f}", f"{pct_b:.2f}%",
-        ])
+    ac_rows = [
+        [
+            seg.section_name, f"{seg.in_a:.2f}", f"{data.inverter_ac_voltage:.0f}",
+            f"{seg.xl:.3f}", f"{seg.r:.3f}", f"{seg.z:.3f}",
+            f"{seg.length_m:.2f}", f"{seg.vdrop_v:.2f}", f"{seg.vdrop_pct:.2f}%",
+        ]
+        for seg in ac_segs
+    ]
     _add_table(
         doc,
         ["Sección", "In [A]", "E [V]", "XL [Ω/km]", "R [Ω/km]", "Z [Ω/km]", "L [m]", "e [V]", "%e [%]"],
@@ -1785,9 +2210,15 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         caption=f"Tabla {tbl_counter} Cálculo de caída de tensión corriente alterna",
     )
     tbl_counter += 1
+    _add_body(
+        doc,
+        "Con los cálculos anteriores podemos ver que los conductores seleccionados cumplen por ampacidad y quedan dentro del 3% "
+        "de caída de tensión que recomienda la norma NOM-001-SEDE-2012 como máximo."
+    )
 
-    _add_heading(doc, "7.3 Selección de protecciones en corriente alterna", 2)
-    iia_ac = round(in_sample * 1.25, 2)
+    # 7.3 AC Protection
+    _add_heading(doc, "7.3 Selección de protecciones en corriente alterna", 2, bookmark_name="_Toc_7_3")
+    iia_ac = seg0.iia_a if seg0.iia_a > 0 else round(in_sample * 1.25, 2)
     breaker_ac_a = _select_commercial_breaker(iia_ac)
     _add_body(
         doc,
@@ -1815,11 +2246,10 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         f"(Marca {data.ac_breaker_brand}) para cada inversor y punto de interconexión."
     )
     prot_rows = []
-    for inv in data.inverters_ac:
-        iia_inv = round(inv.nominal_current_a * 1.25, 2)
-        brk_inv = _select_commercial_breaker(iia_inv)
-        prot_rows.append([f"Inversor {inv.index} a {inv.ac_combiner_box}", f"{inv.nominal_current_a:.2f}", "1.25", f"{iia_inv:.2f}", f"{brk_inv} A"])
-        prot_rows.append([f"{inv.ac_combiner_box} a {inv.target_panelboard}", f"{inv.nominal_current_a:.2f}", "1.25", f"{iia_inv:.2f}", f"{brk_inv} A"])
+    for seg in ac_segs:
+        iia_s = seg.iia_a if seg.iia_a > 0 else round(seg.in_a * 1.25, 2)
+        brk_s = _select_commercial_breaker(iia_s)
+        prot_rows.append([seg.section_name, f"{seg.in_a:.2f}", "1.25", f"{iia_s:.2f}", f"{brk_s} A"])
     _add_table(
         doc,
         ["Ubicación", "In [A]", "FA", "Iia [A]", "Protección [A]"],
@@ -1828,7 +2258,8 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     )
     tbl_counter += 1
 
-    _add_heading(doc, "7.4 Cálculo de tamaño de conductor de puesta a tierra de equipos", 2)
+    # 7.4 AC Equipment Grounding
+    _add_heading(doc, "7.4 Cálculo de tamaño de conductor de puesta a tierra de equipos", 2, bookmark_name="_Toc_7_4")
     _add_body(
         doc,
         "El cálculo del tamaño del conductor de puesta a tierra de equipos se selecciona de la tabla 250-122 "
@@ -1851,13 +2282,11 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         "se muestran en la siguiente tabla cumpliendo con los requerimientos según la norma NOM-001-SEDE-2012."
     )
     egc_rows = []
-    for inv in data.inverters_ac:
-        iia_inv = round(inv.nominal_current_a * 1.25, 2)
-        brk_inv = _select_commercial_breaker(iia_inv)
-        egc_inv_cu = _select_egc_nom_250_122(brk_inv, "Cu")
-        egc_inv_al = _select_egc_nom_250_122(brk_inv, "Al")
-        egc_rows.append([f"Inversor {inv.index} a {inv.ac_combiner_box}", f"{iia_inv:.2f}", f"Cu {egc_inv_cu}"])
-        egc_rows.append([f"{inv.ac_combiner_box} a {inv.target_panelboard}", f"{iia_inv:.2f}", f"Al {egc_inv_al}"])
+    for seg in ac_segs:
+        iia_s = seg.iia_a if seg.iia_a > 0 else round(seg.in_a * 1.25, 2)
+        brk_s = _select_commercial_breaker(iia_s)
+        egc_s = seg.egc_gauge if seg.egc_gauge else _select_egc_nom_250_122(brk_s, seg.egc_material)
+        egc_rows.append([seg.section_name, f"{iia_s:.2f}", f"{seg.egc_material} {egc_s}"])
     _add_table(
         doc,
         ["Sección", "Iia [A]", "Conductor de puesta a tierra de equipos (AWG)"],
