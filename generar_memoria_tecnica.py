@@ -445,8 +445,9 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
         re.I,
     )
     if dc_rows and data.strings:
+        n_st = len(data.strings)
         for idx, (fa_str, mat_str, gauge_num, length_str) in enumerate(dc_rows):
-            if idx < len(data.strings):
+            if idx < n_st:
                 fa_r = _to_float(fa_str)
                 if 0.3 <= fa_r <= 1.0:
                     data.strings[idx].dc_fa = fa_r
@@ -455,6 +456,9 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
                 data.strings[idx].dc_ft = data.dc_temp_factor
                 data.strings[idx].dc_z_ohm_per_km = _lookup_dc_z(f"{gauge_num} AWG", mat_str)
                 _apply_dc_length(data.strings[idx], f"{gauge_num} AWG", _to_float(length_str), data)
+            elif idx < 2 * n_st:
+                st_b = data.strings[idx - n_st]
+                st_b.len_box_to_inv_m = round(_to_float(length_str), 2)
     else:
         # Strategy 2: Generic line-by-line scan for DC cable rows (exclude grounding/CPTE/breaker lines)
         dc_candidates: List[Tuple[str, float]] = []
@@ -738,6 +742,15 @@ def _select_commercial_breaker(iia: float) -> int:
     return ratings[-1]
 
 
+def _select_dc_commercial_protection(iia: float) -> int:
+    """Standard PV DC fuse / breaker ratings per IEC/NOM (e.g. 15, 20, 25, 32, 40, 50, 63 A)."""
+    ratings = [10, 12, 15, 16, 20, 25, 32, 40, 50, 63, 80, 100, 125]
+    for r in ratings:
+        if r >= iia:
+            return r
+    return ratings[-1]
+
+
 def _lookup_ft_90c(t_est_c: float) -> float:
     """NOM-001-SEDE-2012 Tabla 310-15(b)(2)(a) temperature correction factor for 90 °C."""
     table = [
@@ -960,7 +973,7 @@ def _add_inverter_dc_protection_table(
 
     for r_idx, st in enumerate(st_list):
         iia_st = round(st.imax * 1.25, 2)
-        brk_st = _select_commercial_breaker(iia_st)
+        brk_st = _select_dc_commercial_protection(iia_st)
         row = table.rows[r_idx + 1]
         vals = ["", st.string_id, f"{st.imax:.2f}", "1.25", f"{iia_st:.2f}".rstrip("0").rstrip("."), str(brk_st)]
         for c_idx, val in enumerate(vals):
@@ -1108,13 +1121,22 @@ def _populate_toc_page_numbers(docx_path: str, toc_entries: List[Tuple[int, str,
                             pages_text = [(pg.extract_text() or "") for pg in reader.pages]
                         except Exception:
                             pages_text = []
-                    last_pg = 1
+                    # Detect which page holds the TOC itself so we don't match TOC lines as headings
+                    toc_pg_idx = 0
+                    for i_pg, txt_pg in enumerate(pages_text[:4]):
+                        norm_p = " ".join(txt_pg.split())
+                        if "1. Contenido" in norm_p and "7.4 Cálculo de tamaño" in norm_p:
+                            toc_pg_idx = i_pg
+                            break
+                    last_pg = toc_pg_idx + 1
                     for _lvl, label, bm in toc_entries:
+                        if bm == "_Toc_1":
+                            page_map[bm] = str(toc_pg_idx + 1)
+                            last_pg = toc_pg_idx + 2
+                            continue
                         norm_lbl = " ".join(label.split())
                         found = False
-                        for p_idx in range(last_pg - 1, len(pages_text)):
-                            if p_idx == 0 and bm != "_Toc_1":
-                                continue
+                        for p_idx in range(max(last_pg - 1, toc_pg_idx + 1), len(pages_text)):
                             norm_pg = " ".join(pages_text[p_idx].split())
                             if norm_lbl in norm_pg:
                                 page_map[bm] = str(p_idx + 1)
@@ -1126,38 +1148,44 @@ def _populate_toc_page_numbers(docx_path: str, toc_entries: List[Tuple[int, str,
         except Exception:
             page_map = {}
 
-    # 2. On Windows without LibreOffice, try Microsoft Word COM via PowerShell to update fields natively
+    # 2. On Windows without LibreOffice, use Microsoft Word COM via PowerShell to repaginate & update fields
     if not page_map and sys.platform.startswith("win"):
         try:
             abs_p = str(Path(docx_path).resolve()).replace("'", "''")
             ps_cmd = (
-                f"$w = New-Object -ComObject Word.Application; "
-                f"$w.Visible = $false; "
-                f"$d = $w.Documents.Open('{abs_p}'); "
-                f"$d.Fields.Update() | Out-Null; "
-                f"$d.Save(); $d.Close(); $w.Quit()"
+                "$w = $null; "
+                "try { "
+                "$w = New-Object -ComObject Word.Application; "
+                "$w.Visible = $false; "
+                "$w.DisplayAlerts = 0; "
+                f"$d = $w.Documents.Open('{abs_p}', $false, $false); "
+                "$d.Repaginate(); "
+                "foreach ($f in $d.Fields) { $f.Update() | Out-Null }; "
+                "$d.Save(); "
+                "$d.Close($false); "
+                "} finally { if ($w -ne $null) { $w.Quit() } }"
             )
             res = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
                 capture_output=True,
-                timeout=25,
+                timeout=45,
             )
             if res.returncode == 0:
                 return
         except Exception:
             pass
 
-    # 3. Fallback: estimate sequential page numbers if neither LibreOffice nor Word updated them
+    # 3. Fallback: realistic page-number estimate if neither LibreOffice nor Word COM ran
     if not page_map:
-        cur = 1
-        for idx, (lvl, _label, bm) in enumerate(toc_entries):
-            if idx == 0:
-                page_map[bm] = "1"
-                cur = 2
-            else:
-                page_map[bm] = str(cur)
-                if lvl == 0:
-                    cur += 1
+        est_map = {
+            "_Toc_1": 1, "_Toc_2": 2, "_Toc_3": 3, "_Toc_3_1": 3, "_Toc_3_2": 3, "_Toc_3_3": 3,
+            "_Toc_4": 4, "_Toc_4_1": 4, "_Toc_4_2": 4, "_Toc_4_3": 4,
+            "_Toc_5": 5, "_Toc_5_1": 5, "_Toc_5_2": 6, "_Toc_5_3": 6,
+            "_Toc_6": 7, "_Toc_6_1": 7, "_Toc_6_2": 8, "_Toc_6_3": 9, "_Toc_6_4": 10, "_Toc_6_5": 11, "_Toc_6_6": 12,
+            "_Toc_7": 13, "_Toc_7_1": 13, "_Toc_7_2": 14, "_Toc_7_3": 15, "_Toc_7_4": 16,
+        }
+        for _lvl, _lbl, bm in toc_entries:
+            page_map[bm] = str(est_map.get(bm, 1))
 
     # Patch document.xml inside the .docx zip
     try:
@@ -1260,8 +1288,9 @@ def _add_inverter_dc_vdrop_table(
     for st in st_list:
         z_v = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(st.dc_wire_gauge, "Cu")
         l_v = st.len_array_to_box_m
-        e_v = round(2.0 * st.imax * z_v * (l_v / 1000.0), 2)
-        pct_v = round((e_v / st.string_voc) * 100.0, 2) if st.string_voc > 0 else 0.0
+        e_raw = 2.0 * st.imax * z_v * (l_v / 1000.0)
+        e_v = round(e_raw, 2)
+        pct_v = round((e_raw / st.string_voc) * 100.0, 2) if st.string_voc > 0 else 0.0
         vals = ["", st.string_id, f"{st.imax:.2f}", st.dc_wire_gauge, f"{z_v:.3f}", f"{l_v:.2f}", f"{e_v:.2f}", f"{st.string_voc:.2f}", f"{pct_v:.2f}%"]
         for c_idx, val in enumerate(vals):
             cell = table.rows[r_cursor].cells[c_idx]
@@ -1284,8 +1313,9 @@ def _add_inverter_dc_vdrop_table(
     for st in st_list:
         z_v = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(st.dc_wire_gauge, "Cu")
         l_v = st.len_box_to_inv_m if st.len_box_to_inv_m > 0 else 4.0
-        e_v = round(2.0 * st.imax * z_v * (l_v / 1000.0), 2)
-        pct_v = round((e_v / st.string_voc) * 100.0, 2) if st.string_voc > 0 else 0.0
+        e_raw = 2.0 * st.imax * z_v * (l_v / 1000.0)
+        e_v = round(e_raw, 2)
+        pct_v = round((e_raw / st.string_voc) * 100.0, 2) if st.string_voc > 0 else 0.0
         vals = ["", st.string_id, f"{st.imax:.2f}", st.dc_wire_gauge, f"{z_v:.3f}", f"{l_v:.2f}", f"{e_v:.2f}", f"{st.string_voc:.2f}", f"{pct_v:.2f}%"]
         for c_idx, val in enumerate(vals):
             cell = table.rows[r_cursor].cells[c_idx]
@@ -1610,19 +1640,51 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         _add_toc_hyperlink_line(doc, label, bm, indent_lvl)
     doc.add_page_break()
 
-    # --- 2. Sign-Off Sheet ---
+    # --- 2. Sign-Off Sheet (matching 5 two-column blocks in 1000249309.jpg) ---
     _add_heading(doc, "2. Hoja de datos para revisión y aprobación de los involucrados", 1, bookmark_name="_Toc_2")
-    _add_table(
-        doc,
-        ["Campo", "Responsable / Detalle", "Fecha", "Firma"],
-        [
-            ["Departamento", "Ingeniería y Diseño", "", ""],
-            ["Elaboró", data.prepared_by, data.report_date, ""],
-            ["Revisó", data.reviewed_by, "", ""],
-            ["Aprobó", data.approved_by, "", ""],
-            ["Descripción breve de la revisión", "Memoria técnico-descriptiva generada a partir de hoja de cálculo y diagrama unifilar.", "", ""],
-        ],
-    )
+
+    def _add_signoff_block(rows_data: List[Tuple[str, str]], fill_hex: Optional[str] = None) -> None:
+        t = doc.add_table(rows=len(rows_data), cols=2)
+        t.style = "Table Grid"
+        t.alignment = WD_TABLE_ALIGNMENT.CENTER
+        for r_i, (k_txt, v_txt) in enumerate(rows_data):
+            for c_i, txt in enumerate((k_txt, v_txt)):
+                cell = t.rows[r_i].cells[c_i]
+                cell.text = ""
+                cell.width = Cm(4.2 if c_i == 0 else 12.3)
+                cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+                if fill_hex:
+                    _set_cell_fill(cell, fill_hex)
+                _set_cell_padding(cell, top=55, bottom=55, left=90, right=90)
+                p_c = cell.paragraphs[0]
+                p_c.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                _apply_font(p_c.add_run(txt), 9.5)
+        p_gap = doc.add_paragraph()
+        p_gap.paragraph_format.space_before = Pt(0)
+        p_gap.paragraph_format.space_after = Pt(4)
+
+    _add_signoff_block([("Departamento:", "Ingeniería y Diseño")], fill_hex=RESULT_BOX_HEX)
+    _add_signoff_block([("Elaboró:", data.prepared_by), ("Fecha:", data.report_date), ("Firma:", "")])
+    _add_signoff_block([("Revisó:", data.reviewed_by), ("Fecha:", ""), ("Firma:", "")])
+    _add_signoff_block([("Aprobó:", data.approved_by), ("Fecha:", ""), ("Firma:", "")])
+
+    t_desc = doc.add_table(rows=8, cols=1)
+    t_desc.style = "Table Grid"
+    t_desc.alignment = WD_TABLE_ALIGNMENT.CENTER
+    c_hdr = t_desc.rows[0].cells[0]
+    c_hdr.text = ""
+    c_hdr.width = Cm(16.5)
+    _set_cell_fill(c_hdr, RESULT_BOX_HEX)
+    _set_cell_padding(c_hdr, top=55, bottom=55, left=90, right=90)
+    _apply_font(c_hdr.paragraphs[0].add_run("Descripción breve de la revisión:"), 9.5)
+    for r_i in range(1, 8):
+        c_blank = t_desc.rows[r_i].cells[0]
+        c_blank.text = ""
+        c_blank.width = Cm(16.5)
+        _set_cell_padding(c_blank, top=70, bottom=70, left=90, right=90)
+        _apply_font(c_blank.paragraphs[0].add_run(""), 9.5)
+
+    doc.add_page_break()
 
     # --- 3. Introduction ---
     _add_heading(doc, "3. Introducción", 1, bookmark_name="_Toc_3")
@@ -2066,7 +2128,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         _apply_font(p_n.add_run(norm_line), 9.5)
 
     iia_dc = round(imax_sample * 1.25, 2)
-    dc_brk_a = _select_commercial_breaker(iia_dc)
+    dc_brk_a = _select_dc_commercial_protection(iia_dc)
     _add_calc_block(
         doc,
         "Corriente de operación de las protecciones",
