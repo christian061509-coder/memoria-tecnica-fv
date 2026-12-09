@@ -20,6 +20,7 @@ Dependencies:
 import argparse
 import math
 import os
+from pathlib import Path
 import re
 import sys
 from dataclasses import dataclass, field
@@ -268,8 +269,18 @@ def parse_excel_workbook(excel_path: str, data: PVProjectData) -> None:
     for name in wb.sheetnames:
         ws = wb[name]
         lines = []
-        for row in ws.iter_rows(values_only=True):
-            cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
+        for row in ws.iter_rows(values_only=False):
+            cells = []
+            for cell in row:
+                val = cell.value
+                if val is None:
+                    continue
+                if isinstance(val, (int, float)) and cell.number_format and "%" in str(cell.number_format):
+                    s = f"{val * 100.0:.2f}%"
+                else:
+                    s = str(val).strip()
+                if s:
+                    cells.append(s)
             if cells:
                 # Join with tab so adjacent columns (e.g. Ubicacion | Marca) stay cleanly separated
                 lines.append("\t".join(cells))
@@ -410,7 +421,7 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
     # --- Parse DC FT, FA, Testimada & run lengths L [m] ---
     norm_text = raw_text.replace("\t", " ")
     if m_dc_t := re.search(
-        r"(?:690-8|19\.\d+|1[0-8]\.\d+)[^\n]{0,40}\b(?:Si|No)\s+\d+\s+(\d+)\s+(\d+)\s+(0[\.,]\d+)",
+        r"(?:690-8|\d{1,2}[\.,]\d+)[^\n]{0,45}\b(?:Si|No)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(0[\.,]\d+)",
         norm_text,
         re.I,
     ):
@@ -419,7 +430,7 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
         data.dc_temp_factor = _to_float(m_dc_t.group(3))
 
     if m_dc_fa := re.search(
-        r"\b\d+\s+(0?1?[\.,]\d+)\s+(\d+[\.,]\d+)\s+(?:Cu|Al)\s+90\s+\d+(?:/0)?\s+\d+(?:/0)?\s+\d+\s+\d+(?:[\.,]\d+)?\s+0[\.,]\d+",
+        r"\b\d+\s+(1(?:[\.,]0+)?|0[\.,]\d+)\s+(\d+(?:[\.,]\d+)?)\s+(?:Cu|Al)\s+(?:75|90)\s+\d+(?:/0)?\s+\d+(?:/0)?\s+\d+\s+\d+(?:[\.,]\d+)?\s+\d+(?:[\.,]\d+)?",
         norm_text,
         re.I,
     ):
@@ -427,9 +438,9 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
         if 0.3 <= fa_val <= 1.0:
             data.dc_grouping_factor = fa_val
 
-    # Strategy 1: Standard spreadsheet calculation row
+    # Strategy 1: Standard spreadsheet calculation row (supports integer FA=1 and any vdrop)
     dc_rows = re.findall(
-        r"(\d+[\.,]\d+)\s+\d+[\.,]\d+\s+(Cu|Al)\s+(?:75|90)\s+\d+(?:/0)?\s+(\d+(?:/0)?)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+0[\.,]\d+",
+        r"(1(?:[\.,]0+)?|0[\.,]\d+)\s+\d+(?:[\.,]\d+)?\s+(Cu|Al)\s+(?:75|90)\s+\d+(?:/0)?\s+(\d+(?:/0)?)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+\d+(?:[\.,]\d+)?",
         norm_text,
         re.I,
     )
@@ -445,13 +456,15 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
                 data.strings[idx].dc_z_ohm_per_km = _lookup_dc_z(f"{gauge_num} AWG", mat_str)
                 _apply_dc_length(data.strings[idx], f"{gauge_num} AWG", _to_float(length_str), data)
     else:
-        # Strategy 2: Generic line-by-line scan for DC cable rows with gauge + length
+        # Strategy 2: Generic line-by-line scan for DC cable rows (exclude grounding/CPTE/breaker lines)
         dc_candidates: List[Tuple[str, float]] = []
         for line in norm_text.splitlines():
-            if re.search(r"\b(14|12|10|8|6|4)\s*(?:AWG)?\b.*\bCu\b", line, re.I) or re.search(
-                r"\b(?:I\d+|Inv\s*\d+|Cadena\s*\d+|C\d+)\b.*\b(?:14|12|10|8|6)\s*(?:AWG)?\b", line, re.I
+            if re.search(r"puesta\s+a\s+tierra|CPTE|250-122|\bTF\d*\b|\bAl\b|interruptor|Conduit", line, re.I):
+                continue
+            if re.search(r"\b(14|12|10|8|6)\s*(?:AWG)?\b.*\bCu\b", line, re.I) or re.search(
+                r"\b(?:I\d+-MPPT|Inv\s*\d+.*C\d+)\b.*\b(?:14|12|10|8|6)\s*(?:AWG)?\b", line, re.I
             ):
-                g_match = re.search(r"\b(14|12|10|8|6|4)\s*AWG\b", line, re.I) or re.search(r"\s(14|12|10|8|6|4)\s", line)
+                g_match = re.search(r"\b(14|12|10|8|6)\s*AWG\b", line, re.I) or re.search(r"\s(14|12|10|8|6)\s", line)
                 nums = [_to_float(x) for x in re.findall(r"\b(\d+(?:[\.,]\d+)?)\b", line)]
                 plausible = [n for n in nums if 2.0 <= n <= 250.0 and n not in (10.0, 12.0, 14.0, 8.0, 6.0, 90.0, 75.0, 60.0)]
                 if g_match and plausible:
@@ -466,10 +479,11 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
     # --- Parse AC calculation rows from Excel/PDF if present ---
     ac_pat = re.compile(
         r"(?:(Inversor\s+\d+\s+a\s+[^\t\n]+?|Gabinete\s+CA\d+\s+a\s+[^\t\n]+?)\s+)?"
-        r"(?:Si|No)\s+\d+\s+(\d+)\s+(\d+)\s+(0[\.,]\d+)\s+\d+\s+(0?1?[\.,]\d+)\s+(\d+)\s+"
-        r"(\d+[\.,]\d+)\s+(Cu|Al)\s+(?:75|90)\s+(\S+)\s+(\S+)\s+\d+\s+(\d+(?:[\.,]\d+)?)\s+"
-        r"Conduit[^\n]*?\s+(0[\.,]\d+)\s+(0[\.,]\d+)\s+(0[\.,]\d+)\s+(\d+[\.,]\d+)\s+(\d+[\.,]\d+)%"
-        r"(?:[^\n]*?Interruptor[^\n]*?\s+(\d+[\.,]\d+)\s+(Cu|Al)\s+(\S+))?",
+        r"(?:Si|No)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(0[\.,]\d+)\s+\d+\s+"
+        r"(1(?:[\.,]0+)?|0[\.,]\d+)\s+(\d+)\s+"
+        r"(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(?:75|90)\s+(\S+)\s+(\S+)\s+\d+\s+(\d+(?:[\.,]\d+)?)\s+"
+        r"(?:Conduit|Charola|Tuber[ií]a)[^\n]*?\s+(0[\.,]\d+)\s+(0[\.,]\d+)\s+(0[\.,]\d+)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)%?"
+        r"(?:[^\n]*?Interruptor[^\n]*?\s+(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(\S+))?",
         re.I,
     )
     for m_ac in ac_pat.finditer(norm_text):
@@ -989,6 +1003,21 @@ def _add_bookmark(paragraph, bm_name: str) -> None:
     paragraph._p.append(bm_end)
 
 
+def _make_run_rpr(size_half_pt: str = "20", bold: bool = False) -> OxmlElement:
+    rPr = OxmlElement("w:rPr")
+    rFonts = OxmlElement("w:rFonts")
+    rFonts.set(qn("w:ascii"), FONT_NAME)
+    rFonts.set(qn("w:hAnsi"), FONT_NAME)
+    rFonts.set(qn("w:cs"), FONT_NAME)
+    rPr.append(rFonts)
+    sz = OxmlElement("w:sz")
+    sz.set(qn("w:val"), size_half_pt)
+    rPr.append(sz)
+    if bold:
+        rPr.append(OxmlElement("w:b"))
+    return rPr
+
+
 def _add_toc_hyperlink_line(doc: Document, label: str, bm_name: str, indent_lvl: int) -> None:
     p = doc.add_paragraph()
     p.paragraph_format.left_indent = Cm(0.8 * indent_lvl)
@@ -1000,18 +1029,7 @@ def _add_toc_hyperlink_line(doc: Document, label: str, bm_name: str, indent_lvl:
     hlink = OxmlElement("w:hyperlink")
     hlink.set(qn("w:anchor"), bm_name)
     r_el = OxmlElement("w:r")
-    rPr = OxmlElement("w:rPr")
-    rFonts = OxmlElement("w:rFonts")
-    rFonts.set(qn("w:ascii"), FONT_NAME)
-    rFonts.set(qn("w:hAnsi"), FONT_NAME)
-    rFonts.set(qn("w:cs"), FONT_NAME)
-    rPr.append(rFonts)
-    sz = OxmlElement("w:sz")
-    sz.set(qn("w:val"), "20")
-    rPr.append(sz)
-    if indent_lvl == 0:
-        rPr.append(OxmlElement("w:b"))
-    r_el.append(rPr)
+    r_el.append(_make_run_rpr("20", bold=(indent_lvl == 0)))
     t_el = OxmlElement("w:t")
     t_el.text = label
     r_el.append(t_el)
@@ -1021,32 +1039,147 @@ def _add_toc_hyperlink_line(doc: Document, label: str, bm_name: str, indent_lvl:
     # Tab with dotted leader
     _apply_font(p.add_run("\t"), 10.0, bold=(indent_lvl == 0), color=DARK_SLATE)
 
-    # PAGEREF field inside hyperlink so clicking page number also jumps
-    fld = OxmlElement("w:fldSimple")
-    fld.set(qn("w:instr"), f"PAGEREF {bm_name} \\h")
+    # Complex PAGEREF field with w:dirty="true" and a uniquely tagged placeholder for post-processing
+    r_begin = OxmlElement("w:r")
+    fc_begin = OxmlElement("w:fldChar")
+    fc_begin.set(qn("w:fldCharType"), "begin")
+    fc_begin.set(qn("w:dirty"), "true")
+    r_begin.append(fc_begin)
+    p._p.append(r_begin)
+
+    r_instr = OxmlElement("w:r")
+    instr = OxmlElement("w:instrText")
+    instr.set(qn("xml:space"), "preserve")
+    instr.text = f" PAGEREF {bm_name} \\h "
+    r_instr.append(instr)
+    p._p.append(r_instr)
+
+    r_sep = OxmlElement("w:r")
+    fc_sep = OxmlElement("w:fldChar")
+    fc_sep.set(qn("w:fldCharType"), "separate")
+    r_sep.append(fc_sep)
+    p._p.append(r_sep)
+
     r_pg = OxmlElement("w:r")
-    rPr_pg = OxmlElement("w:rPr")
-    rFonts_pg = OxmlElement("w:rFonts")
-    rFonts_pg.set(qn("w:ascii"), FONT_NAME)
-    rFonts_pg.set(qn("w:hAnsi"), FONT_NAME)
-    rFonts_pg.set(qn("w:cs"), FONT_NAME)
-    rPr_pg.append(rFonts_pg)
-    sz_pg = OxmlElement("w:sz")
-    sz_pg.set(qn("w:val"), "20")
-    rPr_pg.append(sz_pg)
-    r_pg.append(rPr_pg)
+    r_pg.append(_make_run_rpr("20", bold=False))
     t_pg = OxmlElement("w:t")
-    t_pg.text = "1"
+    t_pg.text = f"__PG_{bm_name}__"
     r_pg.append(t_pg)
-    fld.append(r_pg)
-    p._p.append(fld)
+    p._p.append(r_pg)
+
+    r_end = OxmlElement("w:r")
+    fc_end = OxmlElement("w:fldChar")
+    fc_end.set(qn("w:fldCharType"), "end")
+    r_end.append(fc_end)
+    p._p.append(r_end)
+
+
+def _populate_toc_page_numbers(docx_path: str, toc_entries: List[Tuple[int, str, str]]) -> None:
+    """Populates real page numbers in the TOC PAGEREF cached text via LibreOffice/PyMuPDF or Windows Word COM."""
+    import shutil
+    import subprocess
+    import tempfile
+    import zipfile
+
+    page_map: Dict[str, str] = {}
+
+    # 1. Try LibreOffice headless -> PDF -> PyMuPDF/pypdf exact heading page lookup
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if soffice:
+        try:
+            with tempfile.TemporaryDirectory() as tmpd:
+                subprocess.run(
+                    [soffice, "--headless", "--convert-to", "pdf", "--outdir", tmpd, docx_path],
+                    capture_output=True,
+                    timeout=45,
+                )
+                pdf_file = Path(tmpd) / (Path(docx_path).stem + ".pdf")
+                if pdf_file.exists():
+                    pages_text: List[str] = []
+                    try:
+                        import fitz as _fitz  # type: ignore
+                        pdf_doc = _fitz.open(str(pdf_file))
+                        pages_text = [pdf_doc[i].get_text("text") for i in range(len(pdf_doc))]
+                        pdf_doc.close()
+                    except Exception:
+                        try:
+                            from pypdf import PdfReader as _PdfReader  # type: ignore
+                            reader = _PdfReader(str(pdf_file))
+                            pages_text = [(pg.extract_text() or "") for pg in reader.pages]
+                        except Exception:
+                            pages_text = []
+                    last_pg = 1
+                    for _lvl, label, bm in toc_entries:
+                        norm_lbl = " ".join(label.split())
+                        found = False
+                        for p_idx in range(last_pg - 1, len(pages_text)):
+                            if p_idx == 0 and bm != "_Toc_1":
+                                continue
+                            norm_pg = " ".join(pages_text[p_idx].split())
+                            if norm_lbl in norm_pg:
+                                page_map[bm] = str(p_idx + 1)
+                                last_pg = p_idx + 1
+                                found = True
+                                break
+                        if not found:
+                            page_map[bm] = str(last_pg)
+        except Exception:
+            page_map = {}
+
+    # 2. On Windows without LibreOffice, try Microsoft Word COM via PowerShell to update fields natively
+    if not page_map and sys.platform.startswith("win"):
+        try:
+            abs_p = str(Path(docx_path).resolve()).replace("'", "''")
+            ps_cmd = (
+                f"$w = New-Object -ComObject Word.Application; "
+                f"$w.Visible = $false; "
+                f"$d = $w.Documents.Open('{abs_p}'); "
+                f"$d.Fields.Update() | Out-Null; "
+                f"$d.Save(); $d.Close(); $w.Quit()"
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                timeout=25,
+            )
+            if res.returncode == 0:
+                return
+        except Exception:
+            pass
+
+    # 3. Fallback: estimate sequential page numbers if neither LibreOffice nor Word updated them
+    if not page_map:
+        cur = 1
+        for idx, (lvl, _label, bm) in enumerate(toc_entries):
+            if idx == 0:
+                page_map[bm] = "1"
+                cur = 2
+            else:
+                page_map[bm] = str(cur)
+                if lvl == 0:
+                    cur += 1
+
+    # Patch document.xml inside the .docx zip
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zin:
+            xml_bytes = zin.read("word/document.xml")
+            other_files = [(item, zin.read(item.filename)) for item in zin.infolist() if item.filename != "word/document.xml"]
+        xml_str = xml_bytes.decode("utf-8")
+        for _lvl, _lbl, bm in toc_entries:
+            xml_str = xml_str.replace(f"__PG_{bm}__", page_map.get(bm, "1"))
+        with zipfile.ZipFile(docx_path, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item, data_b in other_files:
+                zout.writestr(item, data_b)
+            zout.writestr("word/document.xml", xml_str.encode("utf-8"))
+    except Exception:
+        pass
 
 
 def _add_inverter_dc_conductor_table(
     doc: Document, inv_idx: int, st_list: List[StringInfo], data: PVProjectData, table_num: int
 ) -> None:
-    """Renders 1 table per inverter for section 6.2 (DC conductor sizing)."""
-    headers = ["Sección", "Número de cadena", "Imáx [A]", "FT", "FA", "Ic [A]", "Cables por fase", "Conductor", "Calibre"]
+    """Renders 1 table per inverter for section 6.2 matching 1000249302.jpg (9 columns, Calibre bold)."""
+    headers = ["Sección", "Núm. de cadena", "Isc [A]", "FS", "Imáx [A]", "FT", "FA", "Ic [A]", "Calibre"]
     total_rows = 1 + 2 * len(st_list)
     table = doc.add_table(rows=total_rows, cols=9)
     table.style = "Table Grid"
@@ -1057,12 +1190,11 @@ def _add_inverter_dc_conductor_table(
         cell.text = ""
         cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
         _set_cell_fill(cell, RESULT_BOX_HEX)
-        _set_cell_padding(cell, top=60, bottom=60, left=60, right=60)
+        _set_cell_padding(cell, top=60, bottom=60, left=55, right=55)
         p = cell.paragraphs[0]
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         _apply_font(p.add_run(label), 8.5, bold=False, color=DARK_SLATE)
 
-    n = len(st_list)
     tramo_rows = [
         (f"Paneles solares a gabinete CD{inv_idx}", st_list),
         (f"Gabinete CD{inv_idx} a inversor {inv_idx}", st_list),
@@ -1073,16 +1205,19 @@ def _add_inverter_dc_conductor_table(
         for st in grp:
             ft_v = st.dc_ft if st.dc_ft > 0 else data.dc_temp_factor
             fa_v = st.dc_fa if st.dc_fa > 0 else data.dc_grouping_factor
-            ic_v = st.ic_corrected if st.ic_corrected > 0 else round(st.imax / (ft_v * fa_v), 2)
-            vals = ["", st.string_id, f"{st.imax:.2f}", f"{ft_v:.2f}", f"{fa_v:.2f}", f"{ic_v:.2f}", "1", "Cu", st.dc_wire_gauge]
+            ic_v = round(st.imax / (ft_v * fa_v), 2) if (st.imax > 0 and ft_v > 0 and fa_v > 0) else st.ic_corrected
+            vals = [
+                "", st.string_id, f"{st.isc:.2f}", f"{data.dc_safety_factor:.2f}",
+                f"{st.imax:.2f}", f"{ft_v:.2f}", f"{fa_v:.2f}", f"{ic_v:.2f}", st.dc_wire_gauge,
+            ]
             for c_idx, val in enumerate(vals):
                 cell = table.rows[r_cursor].cells[c_idx]
                 cell.text = ""
                 cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-                _set_cell_padding(cell, top=55, bottom=55, left=60, right=60)
+                _set_cell_padding(cell, top=55, bottom=55, left=55, right=55)
                 p = cell.paragraphs[0]
                 p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                _apply_font(p.add_run(val), 8.5)
+                _apply_font(p.add_run(val), 8.5, bold=(c_idx == 8))
             r_cursor += 1
         end_r = r_cursor - 1
         m_cell = table.cell(start_r, 0).merge(table.cell(end_r, 0))
@@ -1096,7 +1231,7 @@ def _add_inverter_dc_conductor_table(
     p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p_cap.paragraph_format.space_before = Pt(3)
     p_cap.paragraph_format.space_after = Pt(10)
-    _apply_font(p_cap.add_run(f"Tabla {table_num} Cálculo de corriente corregida y tamaño de conductores en corriente directa de Inversor {inv_idx}"), 9.0, bold=False, color=DARK_SLATE)
+    _apply_font(p_cap.add_run(f"Tabla {table_num} Cálculo de corriente máxima y corriente corregida de paneles solares de inversor {inv_idx}"), 9.0, bold=False, color=DARK_SLATE)
 
 
 def _add_inverter_dc_vdrop_table(
@@ -1243,6 +1378,29 @@ def _add_body(doc: Document, text: str, bold: bool = False, space_after: float =
     p.paragraph_format.space_after = Pt(space_after)
     p.paragraph_format.line_spacing = 1.15
     _apply_font(p.add_run(text), 10.0, bold=bold)
+
+
+def _add_result_box(doc: Document, result_lhs: str, result_rhs: str) -> None:
+    tbl = doc.add_table(rows=1, cols=1)
+    tbl.alignment = WD_TABLE_ALIGNMENT.LEFT
+    cell = tbl.rows[0].cells[0]
+    cell.width = Cm(8.5)
+    _set_cell_fill(cell, RESULT_BOX_HEX)
+    _set_cell_padding(cell, top=50, bottom=50, left=160, right=160)
+    tc_pr = cell._tc.get_or_add_tcPr()
+    tc_borders = parse_xml(
+        f'<w:tcBorders {nsdecls("w")}>'
+        '<w:top w:val="none"/><w:left w:val="none"/>'
+        '<w:bottom w:val="none"/><w:right w:val="none"/>'
+        '</w:tcBorders>'
+    )
+    tc_pr.append(tc_borders)
+    p_res = cell.paragraphs[0]
+    p_res.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _apply_font(p_res.add_run(f"{result_lhs} =  {result_rhs}"), 9.5, bold=True)
+    p_sp = doc.add_paragraph()
+    p_sp.paragraph_format.space_before = Pt(0)
+    p_sp.paragraph_format.space_after = Pt(4)
 
 
 def _add_calc_block(
@@ -1473,16 +1631,44 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         doc,
         "Esta memoria técnica tiene como objetivo definir las especificaciones de materiales y equipo eléctrico a utilizar "
         "en la construcción de la instalación eléctrica, además de describir las consideraciones aplicadas para el cálculo y "
-        "realización del proyecto. Todos los materiales, equipos y accesorios aquí descritos cumplen con la Norma Oficial "
-        "Mexicana NOM-001-SEDE-2012 y complementan al Diagrama Unifilar y a los planos de instalación eléctrica."
+        "realización del proyecto."
+    )
+    _add_body(
+        doc,
+        "Este proyecto se desarrolló de acuerdo con las normas oficiales para el uso y suministro de energía eléctrica vigentes "
+        "en los Estados Unidos Mexicanos. Todos los materiales, equipos y accesorios que aquí se describen cumplen con los "
+        "lineamientos de la NOM-001 SEDE-2012; y las especificaciones forman parte del proyecto y complementan a los planos de "
+        "instalación eléctrica en todos los aspectos."
+    )
+    _add_body(
+        doc,
+        "Es importante mencionar que las trayectorias de canalizaciones y ubicaciones de tableros y equipos fueron definidas y "
+        "de común acuerdo con el coordinador de la obra, quien deberá supervisar al constructor eléctrico para su correcta instalación."
+    )
+    _add_body(
+        doc,
+        "Cualquier discrepancia en la descripción de algún concepto entre los planos y las especificaciones que aquí se indiquen "
+        "deberá aclararse con el representante de la empresa, quien será el que decida al respecto, con base en la norma oficial "
+        "mexicana NOM-001-SEDE-2012."
     )
 
     _add_heading(doc, "3.2 Descripción y antecedentes de la obra", 2, bookmark_name="_Toc_3_2")
     _add_body(
         doc,
-        f'Se realizarán las instalaciones eléctricas para el proyecto denominado "Sistema fotovoltaico {data.total_dc_kwp:.2f} kWp '
-        f'interconectado a la red de CFE" en {data.project_name} ({data.city}). La ejecución se realizará conforme a las '
-        "normas aplicables en el área eléctrica y los estándares de seguridad requeridos por el cliente."
+        f"Se realizarán las instalaciones eléctricas para el proyecto denominado “Sistema fotovoltaico {data.total_dc_kwp:.2f} kWp "
+        "interconectado a la red de CFE ”. La ejecución del proyecto se realizará de acuerdo con las normas aplicables en el área "
+        "eléctrica y durante la ejecución se cumplirá con las normas de seguridad que el cliente nos solicite para la construcción "
+        "segura de este proyecto."
+    )
+    _add_body(
+        doc,
+        "El personal asignado a la realización de este proyecto ha sido capacitado técnicamente y trabaja con los estándares de "
+        "calidad que la empresa les solicita. Todo el personal cuenta con afiliación al instituto mexicano del seguro social."
+    )
+    _add_body(
+        doc,
+        "El proyecto contempla el desarrollo total del mismo, incluidas todas las instalaciones necesarias para su operación mismas "
+        "que se describen en los alcances del proyecto."
     )
 
     _add_heading(doc, "3.3 Alcances de proyecto", 2, bookmark_name="_Toc_3_3")
@@ -1666,6 +1852,11 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     )
 
     _add_heading(doc, "5.3 Características de diseño", 2, bookmark_name="_Toc_5_3")
+    _add_body(
+        doc,
+        "De acuerdo con las condiciones del inmueble se utilizan diferentes orientaciones. En la tabla 1 se muestra la "
+        "configuración de módulos conectados en serie y cantidad de cadenas por inversor."
+    )
     inv_groups: Dict[int, List[StringInfo]] = {}
     for st in data.strings:
         inv_groups.setdefault(st.inverter, []).append(st)
@@ -1677,9 +1868,9 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         counts: Dict[int, int] = {}
         for s in st_list:
             counts[s.module_count] = counts.get(s.module_count, 0) + 1
-        cfg_str = " + ".join(f"{cnt} x {mods}" for mods, cnt in sorted(counts.items()))
-        design_rows.append([str(inv_idx), str(total_mods), cfg_str, f"{total_mods * data.module_power_wp / 1000:.2f} kWp"])
-    _add_table(doc, ["Inversor", "Paneles", "Configuración (Cadenas x Módulos)", "Potencia CD"], design_rows)
+        cfg_str = "\n".join(f"{cnt} x {mods}" for mods, cnt in sorted(counts.items(), reverse=True))
+        design_rows.append([str(inv_idx), str(total_mods), cfg_str])
+    _add_table(doc, ["INVERSOR", "PANELES", "CONFIGURACIÓN"], design_rows, caption="Tabla 1 Configuración del sistema")
 
     # --- 6. DC Electrical Calculations ---
     _add_heading(doc, "6. Cálculos eléctricos en corriente directa", 1, bookmark_name="_Toc_6")
@@ -1740,9 +1931,23 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         "Ic",
         f"{ic_sample:.2f}  A",
     )
+    p_62_1 = doc.add_paragraph()
+    p_62_1.paragraph_format.space_after = Pt(6)
+    p_62_1.paragraph_format.line_spacing = 1.15
+    _apply_font(
+        p_62_1.add_run(
+            f"De acuerdo con la tabla 310-15(b)(16) para {ic_sample:.2f} A, con temperatura máxima de operación del aislamiento "
+            "del conductor a 90°C y material en cobre, es como mínimo el calibre "
+        ),
+        10.0,
+    )
+    _apply_font(p_62_1.add_run(sample_st.dc_wire_gauge), 10.0, bold=True)
+    _apply_font(p_62_1.add_run(" para que el conductor cumpla con el criterio por ampacidad."), 10.0)
     _add_body(
         doc,
-        f"De acuerdo con la Tabla 310-15(b)(16) a 90 °C en cobre, se selecciona como mínimo calibre {sample_st.dc_wire_gauge} tipo PV Wire."
+        "Ya que en todas las cadenas se utiliza el mismo panel solar, el procedimiento para realizar el cálculo es el mismo. "
+        "A manera de resumen en las siguientes tablas se muestran los resultados de los cálculos desarrollados para tamaño de "
+        "conductores en corriente directa de cada cadena de los inversores."
     )
     for inv_idx in sorted(inv_groups.keys()):
         _add_inverter_dc_conductor_table(doc, inv_idx, inv_groups[inv_idx], data, tbl_counter)
@@ -1955,6 +2160,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     if egc_dc_al in ("8 AWG", "6 AWG"):
         egc_dc_al = "4 AWG"
 
+    imax_66 = round(data.module_isc * 1.25, 2)
     _add_calc_block(
         doc,
         f"Selección de conductor de puesta a tierra de equipos para Inversor {first_inv_idx}",
@@ -1966,7 +2172,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             ("FS2", "Factor de seguridad 690-8(b)(1-a)"),
         ],
         [
-            ("Isc", f"{data.module_isc:.2f}", "A"),
+            ("Isc", f"{imax_66:.2f}", "A"),
             ("FS1", "125", "%"),
             ("FS2", "125", "%"),
         ],
@@ -1985,9 +2191,14 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             ("I protección", f"{i_prot_calc:.0f}", "A"),
             ("Núm. cadenas", str(first_inv_cnt), ""),
         ],
-        "Conductor de puesta a tierra de equipos (CPTE)",
-        f"{egc_dc_al}   Conductor de aluminio",
+        "I protección total",
+        f"{i_prot_tot:.0f}  A",
     )
+    _add_body(
+        doc,
+        "Por lo tanto, obtenido de Tabla 250-122.- Tamaño mínimo de los conductores de puesta a tierra para canalizaciones y equipos."
+    )
+    _add_result_box(doc, "Conductor de puesta a tierra de equipos (CPTE) TF", f"{egc_dc_al}   Conductor de aluminio")
     _add_body(
         doc,
         "A manera de resumen en las siguientes tablas se muestran los resultados de selección de conductor de puesta a tierra de equipos de cada grupo de cadenas."
@@ -2296,6 +2507,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     doc.save(output_path)
+    _populate_toc_page_numbers(output_path, toc_entries)
     return os.path.abspath(output_path)
 
 
