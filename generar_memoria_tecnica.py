@@ -504,8 +504,7 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
 
     # --- Parse AC calculation rows from Excel/PDF if present ---
     ac_pat = re.compile(
-        r"(?:(Inversor\s+\d+\s+a\s+(?:Gabinete\s+)?CA\d+|Gabinete\s+CA\d+\s+a\s+(?:Tablero(?:\s+Existente|\s+Principal|\s+General)?|Gabinete\s+CA\d+))"
-        r"(?:\s+0[\.,]\d+\s+\d+(?:[\.,]\d+)?\s+\d+(?:[\.,]\d+)?\s+\dF-\dH\s+(\d+(?:[\.,]\d+)?))?[^\n]{0,30}?)?"
+        r"(?:([^\n]{3,110}?)\s+0[\.,]\d+\s+\d+(?:[\.,]\d+)?\s+\d+(?:[\.,]\d+)?\s+\dF-\dH\s+(\d+(?:[\.,]\d+)?)[^\n]{0,40}?)?"
         r"(?:Si|No)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(0[\.,]\d+)\s+\d+\s+"
         r"(1(?:[\.,]0+)?|0[\.,]\d+)\s+(\d+)\s+"
         r"(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(?:75|90)\s+(\S+)\s+(\S+)\s+\d+\s+(\d+(?:[\.,]\d+)?)\s+"
@@ -525,8 +524,13 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
         ic_v = _to_float(m_ac.group(8))
         mat_v = m_ac.group(9).strip()
         g_used = m_ac.group(11).strip()
-        if "AWG" not in g_used.upper() and "KCMIL" not in g_used.upper():
-            g_used = f"{g_used} AWG"
+        up_g = g_used.upper()
+        if "AWG" not in up_g and "KCMIL" not in up_g and "MCM" not in up_g:
+            g_num_m = re.fullmatch(r"(\d+)", g_used)
+            if g_num_m and int(g_num_m.group(1)) >= 250:
+                g_used = f"{g_used} MCM"
+            else:
+                g_used = f"{g_used} AWG"
         len_v = _to_float(m_ac.group(12))
         xl_v = _to_float(m_ac.group(13))
         r_v = _to_float(m_ac.group(14))
@@ -768,10 +772,19 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
         sp_invs: List[Tuple[int, float, float, int]] = []
 
         for p, x, y, t in spatial_items:
-            if m_box := re.search(r"GABINETE\s+(CD\d+)", t, re.I):
-                sp_boxes.append((p, x, y, f"Gabinete {m_box.group(1).upper()}"))
-            if m_st := re.search(r"I(\d+)-MPPT(\d+)-C(\d+)-M1:(\d+)", t, re.I):
+            if m_box := re.search(r"(?:GABINETE|GAB\.?)\s*[-:]?\s*CD\s*-?\s*(\d+)", t, re.I):
+                sp_boxes.append((p, x, y, f"Gabinete CD{int(m_box.group(1))}"))
+            if m_st := re.search(r"\bI(\d+)\s*-\s*MPPT(\d+)\s*-\s*C(\d+)\s*-\s*M\d+\s*:\s*(\d+)", t, re.I):
                 sp_strs.append((p, x, y, int(m_st.group(1)), int(m_st.group(2)), f"C{m_st.group(3)}", int(m_st.group(4))))
+        # Fallback if GABINETE and CD# are split into separate text objects or strings omit -M1:XX
+        if not sp_boxes:
+            for p, x, y, t in spatial_items:
+                if m_cd := re.fullmatch(r"CD\s*-?\s*(\d+)", t.strip(), re.I):
+                    sp_boxes.append((p, x, y, f"Gabinete CD{int(m_cd.group(1))}"))
+        if not sp_strs:
+            for p, x, y, t in spatial_items:
+                if m_st2 := re.search(r"\bI(\d+)\s*-\s*MPPT(\d+)\s*-\s*C(\d+)\b", t, re.I):
+                    sp_strs.append((p, x, y, int(m_st2.group(1)), int(m_st2.group(2)), f"C{m_st2.group(3)}", 0))
             if m_len := re.search(r"L\s*=\s*(\d+(?:[\.,]\d+)?)\s*m\b", t, re.I):
                 sp_lens.append((p, x, y, _to_float(m_len.group(1))))
             if m_g := re.search(r"PV\s*wire[^\n]*?-(\d+(?:/0)?)\s*AWG", t, re.I):
@@ -992,12 +1005,14 @@ def _lookup_ft_90c(t_est_c: float) -> float:
 
 def _lookup_xl_r_z(gauge: str, material: str = "Cu") -> Tuple[float, float, float]:
     """NOM-001-SEDE-2012 Tabla 9 (XL, R, Z in Ohm/km) for 75/90°C PVC/Al/steel conduit."""
-    g = gauge.replace("AWG", "").replace("kcmil", "").strip().upper()
+    g = re.sub(r"\b(AWG|KCMIL|MCM)\b", "", gauge, flags=re.I).strip().upper()
     cu_tbl = {
         "14": (0.190, 10.2, 8.90), "12": (0.177, 6.6, 5.60), "10": (0.164, 3.9, 3.60),
         "8": (0.171, 2.56, 2.30), "6": (0.167, 1.61, 1.48), "4": (0.157, 1.02, 0.95),
         "2": (0.148, 0.62, 0.62), "1/0": (0.177, 0.390, 0.347), "2/0": (0.174, 0.310, 0.289),
         "3/0": (0.171, 0.246, 0.236), "4/0": (0.167, 0.197, 0.197),
+        "250": (0.171, 0.171, 0.167), "300": (0.167, 0.141, 0.144), "350": (0.164, 0.125, 0.128),
+        "400": (0.161, 0.108, 0.115), "500": (0.157, 0.089, 0.098),
     }
     al_tbl = {
         "6": (0.167, 2.66, 2.35), "4": (0.157, 1.67, 1.48), "2": (0.148, 1.05, 0.95),
