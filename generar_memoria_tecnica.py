@@ -503,38 +503,53 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
                 if s.len_array_to_box_m <= 0:
                     _apply_dc_length(s, s.dc_wire_gauge, fallback_len, data)
 
-    # --- Parse AC calculation rows from Excel/PDF if present (line-by-line for full section fidelity) ---
+    # --- Parse AC calculation rows from Excel/PDF if present (tab-aware & line-by-line) ---
     ac_core_pat = re.compile(
         r"(?:Si|No)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(0[\.,]\d+|1(?:[\.,]0+)?)\s+\d+\s+"
         r"(1(?:[\.,]0+)?|0[\.,]\d+)\s+(\d+)\s+"
         r"(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(?:75|90)\s+(\S+)\s+(\S+)\s+\d+\s+(\d+(?:[\.,]\d+)?)\s+"
         r"(?:Conduit|Charola|Tuber[ií]a)[^\n]*?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)%?"
-        r"(?:[^\n]*?Interruptor[^\n]*?\s+(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(\S+))?",
+        r"(?:[^\n]*?\s+(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(\d+(?:/0)?))?",
         re.I,
     )
-    for ln_ac in norm_text.splitlines():
+    seen_ac_keys: set = set()
+    for raw_ln in raw_text.splitlines():
+        ln_ac = raw_ln.replace("\t", " ")
         m_ac = ac_core_pat.search(ln_ac)
         if not m_ac:
             continue
+        raw_prefix = raw_ln[:max(0, len(raw_ln) - len(ln_ac[m_ac.start():]))].strip()
         prefix_ac = ln_ac[:m_ac.start()].strip()
         sec_lbl = ""
         in_row_v = 0.0
         volt_row_v = 0.0
-        if m_pre := re.search(
-            r"^(.*?)\s+(?:0[\.,]\d+|1(?:[\.,]0+)?)\s+(\d+(?:[\.,]\d+)?)\s+\d+(?:[\.,]\d+)?\s+\dF\s*-\s*\dH\s+(\d+(?:[\.,]\d+)?)",
-            prefix_ac,
-            re.I,
-        ):
-            sec_lbl = m_pre.group(1).strip()
-            volt_row_v = _to_float(m_pre.group(2))
-            in_row_v = _to_float(m_pre.group(3))
-        elif prefix_ac:
-            # Universal fallback: section name is text before the first standalone numeric column; In is the last number before Si/No
-            sec_lbl = re.split(r"\s+(?:0[\.,]\d+|1(?:[\.,]0+)?|\d{2,4}(?:[\.,]\d+)?)(?:\s+|$)|\s+\dF\b", prefix_ac, maxsplit=1, flags=re.I)[0].strip()
-            if m_in_p := re.search(r"(\d+(?:[\.,]\d+)?)\s*$", prefix_ac):
-                in_row_v = _to_float(m_in_p.group(1))
-            if m_vp := re.search(r"\b(120|127|208|220|240|277|440|480)\b", prefix_ac):
-                volt_row_v = float(m_vp.group(1))
+        if "\t" in raw_prefix:
+            tab_cells = [c.strip() for c in raw_prefix.split("\t") if c.strip()]
+            if tab_cells and not re.fullmatch(r"[\d\.,]+", tab_cells[0]):
+                sec_lbl = tab_cells[0]
+            for tc in reversed(tab_cells[1:]):
+                if re.fullmatch(r"\d+(?:[\.,]\d+)?", tc):
+                    in_row_v = _to_float(tc)
+                    break
+            for tc in tab_cells[1:]:
+                if re.fullmatch(r"(120|127|208|220|240|277|440|480)", tc):
+                    volt_row_v = float(tc)
+                    break
+        if not sec_lbl:
+            if m_pre := re.search(
+                r"^(.*?)\s+(?:0[\.,]\d+|1(?:[\.,]0+)?)\s+(\d+(?:[\.,]\d+)?)\s+\d+(?:[\.,]\d+)?\s+\dF\s*-\s*\dH\s+(\d+(?:[\.,]\d+)?)",
+                prefix_ac,
+                re.I,
+            ):
+                sec_lbl = m_pre.group(1).strip()
+                volt_row_v = _to_float(m_pre.group(2))
+                in_row_v = _to_float(m_pre.group(3))
+            elif prefix_ac:
+                sec_lbl = re.split(r"\s+(?:0[\.,]\d+|1(?:[\.,]0+)?|\d{2,4}(?:[\.,]\d+)?)(?:\s+|$)|\s+\dF\b", prefix_ac, maxsplit=1, flags=re.I)[0].strip()
+                if m_in_p := re.search(r"(\d+(?:[\.,]\d+)?)\s*$", prefix_ac):
+                    in_row_v = _to_float(m_in_p.group(1))
+                if m_vp := re.search(r"\b(120|127|208|220|240|277|440|480)\b", prefix_ac):
+                    volt_row_v = float(m_vp.group(1))
 
         adder_v = _to_float(m_ac.group(1))
         test_v = _to_float(m_ac.group(2))
@@ -572,6 +587,10 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
             idx_ac = len(data.ac_segments) + 1
             sec_lbl = f"Inversor {idx_ac} a Gabinete CA{idx_ac}" if mat_v.lower() == "cu" else f"Gabinete CA{idx_ac} a Tablero Existente"
         in_est = round(in_row_v, 2) if in_row_v > 0 else (round(ic_v * ft_v * fa_v, 2) if ic_v > 0 else 0.0)
+        dedup_k = (sec_lbl.lower(), round(in_est, 1), round(ic_v, 1), g_used, round(len_v, 1))
+        if dedup_k in seen_ac_keys:
+            continue
+        seen_ac_keys.add(dedup_k)
         data.ac_segments.append(
             ACSegmentInfo(
                 section_name=sec_lbl, in_a=in_est, voltage_v=volt_row_v, ft=ft_v, fa=fa_v, ic_a=ic_v,
@@ -835,18 +854,33 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                 if m_cd := re.fullmatch(r"CD\s*-?\s*(\d+)", t.strip(), re.I):
                     sp_boxes.append((p, x, y, f"Gabinete CD{int(m_cd.group(1))}"))
 
+        # Pre-assign each Gabinete CD# box to its owning inverter (by closest string of that inverter)
+        box_owner_map: Dict[Tuple[int, float, float, str], int] = {}
+        for p_b, xb, yb, bname in sp_boxes:
+            same_p_strs_all = [s for s in sp_strs if s[0] == p_b]
+            if not same_p_strs_all:
+                continue
+            dx_sp = (max(s[1] for s in same_p_strs_all) - min(s[1] for s in same_p_strs_all)) if len(same_p_strs_all) > 1 else 1.0
+            dy_sp = (max(s[2] for s in same_p_strs_all) - min(s[2] for s in same_p_strs_all)) if len(same_p_strs_all) > 1 else 1.0
+            if dx_sp >= dy_sp:
+                closest_s = min(same_p_strs_all, key=lambda s: abs(xb - s[1]) + 0.15 * abs(yb - s[2]))
+            else:
+                closest_s = min(same_p_strs_all, key=lambda s: abs(yb - s[2]) + 0.15 * abs(xb - s[1]))
+            box_owner_map[(p_b, xb, yb, bname)] = closest_s[3]
+
         for p, xs, ys, inv_n, mppt_n, cid, mod_n in sp_strs:
             key_st = (inv_n, cid)
-            # 1. Nearest Gabinete CD# (auto-adapts to vertical or horizontal SLD layout)
+            # 1. Nearest Gabinete CD# belonging to this inverter (auto-adapts to vertical or horizontal SLD layout)
             same_p_strs = [s for s in sp_strs if s[0] == p]
             dx_span = (max(s[1] for s in same_p_strs) - min(s[1] for s in same_p_strs)) if len(same_p_strs) > 1 else 1.0
             dy_span = (max(s[2] for s in same_p_strs) - min(s[2] for s in same_p_strs)) if len(same_p_strs) > 1 else 1.0
             is_horiz_row = dx_span >= dy_span
+            owned_boxes = [b for b in sp_boxes if b[0] == p and box_owner_map.get(b) == inv_n]
             if is_horiz_row:
-                cand_b = [b for b in sp_boxes if b[0] == p and b[2] < ys] or [b for b in sp_boxes if b[0] == p]
+                cand_b = [b for b in owned_boxes if b[2] < ys] or owned_boxes or [b for b in sp_boxes if b[0] == p and b[2] < ys] or [b for b in sp_boxes if b[0] == p]
                 dist_fn = lambda b: abs(b[1] - xs) + 0.15 * abs(b[2] - ys)
             else:
-                cand_b = [b for b in sp_boxes if b[0] == p]
+                cand_b = owned_boxes or [b for b in sp_boxes if b[0] == p]
                 dist_fn = lambda b: abs(b[2] - ys) + 0.15 * abs(b[1] - xs)
             yb_ref = ys - 3200.0
             if cand_b:
@@ -1117,6 +1151,16 @@ def _set_cell_fill(cell, hex_color: str) -> None:
     cell._tc.get_or_add_tcPr().append(shading)
 
 
+def _set_cell_text_direction_vertical(cell) -> None:
+    """Rotates table cell text vertically bottom-to-top (btLr)."""
+    tcPr = cell._tc.get_or_add_tcPr()
+    for old in tcPr.findall(qn("w:textDirection")):
+        tcPr.remove(old)
+    td = OxmlElement("w:textDirection")
+    td.set(qn("w:val"), "btLr")
+    tcPr.append(td)
+
+
 def _set_cell_padding(cell, top=80, bottom=80, left=120, right=120) -> None:
     tc_pr = cell._tc.get_or_add_tcPr()
     tc_mar = OxmlElement("w:tcMar")
@@ -1209,6 +1253,7 @@ def _add_inverter_string_table(doc: Document, inv_idx: int, st_list: List[String
     inv_cell = table.cell(0, 0).merge(table.cell(len(st_list), 0))
     inv_cell.text = ""
     inv_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+    _set_cell_text_direction_vertical(inv_cell)
     _set_cell_fill(inv_cell, RESULT_BOX_HEX)
     p_inv = inv_cell.paragraphs[0]
     p_inv.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -1281,6 +1326,7 @@ def _add_inverter_dc_protection_table(
     inv_cell = table.cell(0, 0).merge(table.cell(len(st_list), 0))
     inv_cell.text = ""
     inv_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+    _set_cell_text_direction_vertical(inv_cell)
     _set_cell_fill(inv_cell, RESULT_BOX_HEX)
     p_inv = inv_cell.paragraphs[0]
     p_inv.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -2920,7 +2966,9 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         "(Tamaño de los conductores de puesta a tierra de equipos) basado en el valor nominal del dispositivo de protección "
         "de sobrecorriente del circuito."
     )
-    egc_cu = _select_egc_nom_250_122(breaker_ac_a, "Cu")
+    egc_g0 = seg0.egc_gauge if seg0.egc_gauge else _select_egc_nom_250_122(breaker_ac_a, "Cu")
+    egc_mat0 = seg0.egc_material if seg0.egc_material else "Cu"
+    egc_mat_txt = "Conductor de aluminio" if egc_mat0.lower() == "al" else "Conductor de cobre"
     _add_calc_block(
         doc,
         "Selección de conductor de puesta a tierra de equipos para inversor 1",
@@ -2928,7 +2976,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         [("Iia", "Corriente de interruptor automático")],
         [],
         "Conductor de puesta a tierra de equipos (CPTE)",
-        f"{egc_cu}   Conductor de cobre",
+        f"{egc_g0}   {egc_mat_txt}",
     )
     _add_body(
         doc,
@@ -2992,7 +3040,7 @@ def launch_gui() -> None:
     from tkinter import filedialog, messagebox
 
     root = tk.Tk()
-    root.title("PV Technical Report Generator v20 (NOM-001-SEDE-2012)")
+    root.title("PV Technical Report Generator v21 (NOM-001-SEDE-2012)")
     root.geometry("560x360")
     root.resizable(False, False)
 
