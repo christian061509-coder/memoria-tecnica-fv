@@ -811,26 +811,29 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
         sp_gauges: List[Tuple[int, float, float, str]] = []
         sp_invs: List[Tuple[int, float, float, int]] = []
 
+        sp_strs_by_key: Dict[Tuple[int, str], Tuple[int, float, float, int, int, str, int]] = {}
         for p, x, y, t in spatial_items:
             if m_box := re.search(r"(?:GABINETE|GAB\.?)\s*[-:]?\s*CD\s*-?\s*(\d+)", t, re.I):
                 sp_boxes.append((p, x, y, f"Gabinete CD{int(m_box.group(1))}"))
             if m_st := re.search(r"\bI(\d+)\s*-\s*MPPT(\d+)\s*-\s*C(\d+)\s*-\s*M\d+\s*:\s*(\d+)", t, re.I):
-                sp_strs.append((p, x, y, int(m_st.group(1)), int(m_st.group(2)), f"C{m_st.group(3)}", int(m_st.group(4))))
+                k_sp = (int(m_st.group(1)), f"C{m_st.group(3)}")
+                sp_strs_by_key[k_sp] = (p, x, y, int(m_st.group(1)), int(m_st.group(2)), f"C{m_st.group(3)}", int(m_st.group(4)))
+            elif m_st2 := re.search(r"\bI(\d+)\s*-\s*(?:MPPT(\d+)\s*-\s*)?C(\d+)\b", t, re.I):
+                k_sp = (int(m_st2.group(1)), f"C{m_st2.group(3)}")
+                if k_sp not in sp_strs_by_key:
+                    sp_strs_by_key[k_sp] = (p, x, y, int(m_st2.group(1)), int(m_st2.group(2) or m_st2.group(3)), f"C{m_st2.group(3)}", 0)
             if m_len := re.search(r"L\s*=\s*(\d+(?:[\.,]\d+)?)\s*m\b", t, re.I):
                 sp_lens.append((p, x, y, _to_float(m_len.group(1))))
             if m_g := re.search(r"PV\s*wire[^\n]*?-(\d+(?:/0)?)\s*AWG", t, re.I):
                 sp_gauges.append((p, x, y, f"{m_g.group(1)} AWG"))
             if m_iv := re.fullmatch(r"INVERSOR\s+(\d+)", t.strip(), re.I):
                 sp_invs.append((p, x, y, int(m_iv.group(1))))
-        # Fallback if GABINETE and CD# are split into separate text objects or strings omit -M1:XX
+        sp_strs = list(sp_strs_by_key.values())
+        # Fallback if GABINETE and CD# are split into separate text objects
         if not sp_boxes:
             for p, x, y, t in spatial_items:
                 if m_cd := re.fullmatch(r"CD\s*-?\s*(\d+)", t.strip(), re.I):
                     sp_boxes.append((p, x, y, f"Gabinete CD{int(m_cd.group(1))}"))
-        if not sp_strs:
-            for p, x, y, t in spatial_items:
-                if m_st2 := re.search(r"\bI(\d+)\s*-\s*(?:MPPT(\d+)\s*-\s*)?C(\d+)\b", t, re.I):
-                    sp_strs.append((p, x, y, int(m_st2.group(1)), int(m_st2.group(2) or m_st2.group(3)), f"C{m_st2.group(3)}", 0))
 
         for p, xs, ys, inv_n, mppt_n, cid, mod_n in sp_strs:
             key_st = (inv_n, cid)
@@ -2989,7 +2992,7 @@ def launch_gui() -> None:
     from tkinter import filedialog, messagebox
 
     root = tk.Tk()
-    root.title("PV Technical Report Generator (NOM-001-SEDE-2012)")
+    root.title("PV Technical Report Generator v20 (NOM-001-SEDE-2012)")
     root.geometry("560x360")
     root.resizable(False, False)
 
