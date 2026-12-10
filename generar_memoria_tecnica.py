@@ -236,6 +236,8 @@ class PVProjectData:
     dc_grouping_factor: float = 0.80
     dc_z_ohm_per_km: float = 2.773
     ac_segments: List[ACSegmentInfo] = field(default_factory=list)
+    sld_ac_egc_map: Dict[int, Tuple[str, str]] = field(default_factory=dict)
+    sld_ac_egc_default: Optional[Tuple[str, str]] = None
     ac_temp_adder_c: float = 22.0
     ac_testimada_c: Optional[float] = None
     ac_ft: Optional[float] = None
@@ -295,6 +297,26 @@ def parse_excel_pdf(pdf_path: str, data: PVProjectData) -> None:
     """Extracts project sizing data from an Excel workbook exported to PDF."""
     raw_text = _extract_pdf_text(pdf_path)
     _parse_calculation_text(raw_text, data)
+
+
+def _normalize_ac_section_name(sec: str) -> str:
+    """Normalizes Excel AC section labels to standard report naming."""
+    s = re.sub(r"\s+", " ", (sec or "").strip())
+    if not s:
+        return s
+    # "INV2 | CA2 a Tablero SFV" -> "Gabinete CA2 (Inv. 2) a Tablero SFV"
+    m_pipe = re.match(r"^INV\s*(\d+)\s*\|\s*(?:Gabinete\s*)?(CA\d+)\s+a\s+(.+)$", s, re.I)
+    if m_pipe:
+        s = f"Gabinete {m_pipe.group(2).upper()} (Inv. {int(m_pipe.group(1))}) a {m_pipe.group(3).strip()}"
+    else:
+        # "Inversor 1 a CA1" -> "Inversor 1 a Gabinete CA1"
+        s = re.sub(r"\bInversor\s+(\d+)\s+a\s+(CA\d+)\b", lambda m: f"Inversor {int(m.group(1))} a Gabinete {m.group(2).upper()}", s, flags=re.I)
+        # "CA1 a CA2" -> "Gabinete CA1 a Gabinete CA2"
+        s = re.sub(r"^(CA\d+)\s+a\s+", lambda m: f"Gabinete {m.group(1).upper()} a ", s, flags=re.I)
+        s = re.sub(r"\ba\s+(CA\d+)\b", lambda m: f"a Gabinete {m.group(1).upper()}", s, flags=re.I)
+    s = re.sub(r"\btransformador\b", "Transformador", s, flags=re.I)
+    s = re.sub(r"\bpunto de interconexi[oó]n\b", "Punto de Interconexión", s, flags=re.I)
+    return s
 
 
 def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
@@ -586,6 +608,7 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
         if not sec_lbl:
             idx_ac = len(data.ac_segments) + 1
             sec_lbl = f"Inversor {idx_ac} a Gabinete CA{idx_ac}" if mat_v.lower() == "cu" else f"Gabinete CA{idx_ac} a Tablero Existente"
+        sec_lbl = _normalize_ac_section_name(sec_lbl)
         in_est = round(in_row_v, 2) if in_row_v > 0 else (round(ic_v * ft_v * fa_v, 2) if ic_v > 0 else 0.0)
         dedup_k = (sec_lbl.lower(), round(in_est, 1), round(ic_v, 1), g_used, round(len_v, 1))
         if dedup_k in seen_ac_keys:
@@ -599,6 +622,21 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
                 iia_a=iia_v, egc_material=egc_mat, egc_gauge=egc_g,
             )
         )
+
+    # Drop redundant summary rows like "Gabinete CA2 a Tablero SFV" when "Gabinete CA2 (Inv. X) a Tablero SFV" exists
+    if data.ac_segments:
+        inv_box_dests = set()
+        for seg in data.ac_segments:
+            if m_ib := re.match(r"^Gabinete\s+(CA\d+)\s+\(Inv\.\s*\d+\)\s+a\s+(.+)$", seg.section_name, re.I):
+                inv_box_dests.add((m_ib.group(1).upper(), m_ib.group(2).strip().lower(), round(seg.in_a, 1)))
+        if inv_box_dests:
+            filtered_ac = []
+            for seg in data.ac_segments:
+                m_sum = re.match(r"^Gabinete\s+(CA\d+)\s+a\s+(.+)$", seg.section_name, re.I)
+                if m_sum and (m_sum.group(1).upper(), m_sum.group(2).strip().lower(), round(seg.in_a, 1)) in inv_box_dests:
+                    continue
+                filtered_ac.append(seg)
+            data.ac_segments = filtered_ac
 
 
 def _make_string(inv: int, str_id: str, mppt: int, mods: int, data: PVProjectData) -> StringInfo:
@@ -829,6 +867,7 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
         sp_lens: List[Tuple[int, float, float, float]] = []
         sp_gauges: List[Tuple[int, float, float, str]] = []
         sp_invs: List[Tuple[int, float, float, int]] = []
+        sp_ac_egc: List[Tuple[int, float, float, str, str]] = []
 
         sp_strs_by_key: Dict[Tuple[int, str], Tuple[int, float, float, int, int, str, int]] = {}
         for p, x, y, t in spatial_items:
@@ -847,6 +886,9 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                 sp_gauges.append((p, x, y, f"{m_g.group(1)} AWG"))
             if m_iv := re.fullmatch(r"INVERSOR\s+(\d+)", t.strip(), re.I):
                 sp_invs.append((p, x, y, int(m_iv.group(1))))
+            if m_egc := re.search(r"(?:1\s*\([^)]*TF[^)]*\)[^\n]*?|Desnudo[-\s]+)(Cu|Al)[-\s]+(\d+(?:/0)?)\s*AWG", t, re.I):
+                if not re.search(r"TF\d+", t, re.I):
+                    sp_ac_egc.append((p, x, y, m_egc.group(1).capitalize(), f"{m_egc.group(2)} AWG"))
         sp_strs = list(sp_strs_by_key.values())
         # Fallback if GABINETE and CD# are split into separate text objects
         if not sp_boxes:
@@ -854,19 +896,30 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                 if m_cd := re.fullmatch(r"CD\s*-?\s*(\d+)", t.strip(), re.I):
                     sp_boxes.append((p, x, y, f"Gabinete CD{int(m_cd.group(1))}"))
 
-        # Pre-assign each Gabinete CD# box to its owning inverter (by closest string of that inverter)
+        # Pre-assign each Gabinete CD# box to its owning inverter using inverter centroids (not edge strings!)
         box_owner_map: Dict[Tuple[int, float, float, str], int] = {}
-        for p_b, xb, yb, bname in sp_boxes:
-            same_p_strs_all = [s for s in sp_strs if s[0] == p_b]
-            if not same_p_strs_all:
+        pages_with_boxes = {b[0] for b in sp_boxes}
+        for p_b in pages_with_boxes:
+            p_boxes = [b for b in sp_boxes if b[0] == p_b]
+            p_strs = [s for s in sp_strs if s[0] == p_b]
+            if not p_strs:
                 continue
-            dx_sp = (max(s[1] for s in same_p_strs_all) - min(s[1] for s in same_p_strs_all)) if len(same_p_strs_all) > 1 else 1.0
-            dy_sp = (max(s[2] for s in same_p_strs_all) - min(s[2] for s in same_p_strs_all)) if len(same_p_strs_all) > 1 else 1.0
-            if dx_sp >= dy_sp:
-                closest_s = min(same_p_strs_all, key=lambda s: abs(xb - s[1]) + 0.15 * abs(yb - s[2]))
-            else:
-                closest_s = min(same_p_strs_all, key=lambda s: abs(yb - s[2]) + 0.15 * abs(xb - s[1]))
-            box_owner_map[(p_b, xb, yb, bname)] = closest_s[3]
+            dx_sp = (max(s[1] for s in p_strs) - min(s[1] for s in p_strs)) if len(p_strs) > 1 else 1.0
+            dy_sp = (max(s[2] for s in p_strs) - min(s[2] for s in p_strs)) if len(p_strs) > 1 else 1.0
+            inv_ids_p = sorted({s[3] for s in p_strs})
+            inv_centroids: Dict[int, Tuple[float, float]] = {}
+            for iid in inv_ids_p:
+                i_strs = [s for s in p_strs if s[3] == iid]
+                cx = sum(s[1] for s in i_strs) / len(i_strs)
+                cy = sum(s[2] for s in i_strs) / len(i_strs)
+                inv_centroids[iid] = (cx, cy)
+            for b in p_boxes:
+                _, xb, yb, _ = b
+                if dx_sp >= dy_sp:
+                    best_inv = min(inv_ids_p, key=lambda iid: abs(xb - inv_centroids[iid][0]) + 0.15 * abs(yb - inv_centroids[iid][1]))
+                else:
+                    best_inv = min(inv_ids_p, key=lambda iid: abs(yb - inv_centroids[iid][1]) + 0.15 * abs(xb - inv_centroids[iid][0]))
+                box_owner_map[b] = best_inv
 
         for p, xs, ys, inv_n, mppt_n, cid, mod_n in sp_strs:
             key_st = (inv_n, cid)
@@ -922,6 +975,14 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
             l1 = pairs_sorted[0][1]
             l2 = pairs_sorted[1][1] if len(pairs_sorted) > 1 else 0.0
             sld_ac_len_map[inv_n] = (l1, l2)
+        for p, xe, ye, emat, eg in sp_ac_egc:
+            invs_on_p = [iv for iv in sp_invs if iv[0] == p and (iv[2] - 7000.0) < ye < iv[2]]
+            if invs_on_p:
+                nearest_iv = min(invs_on_p, key=lambda iv: abs(xe - iv[1]))
+                if abs(xe - nearest_iv[1]) < 2500.0 and nearest_iv[3] not in data.sld_ac_egc_map:
+                    data.sld_ac_egc_map[nearest_iv[3]] = (emat, eg)
+            if data.sld_ac_egc_default is None:
+                data.sld_ac_egc_default = (emat, eg)
 
     # Sequential fallback if spatial_items produced nothing
     if not sld_box_map and not sld_len_arr_map:
@@ -2737,8 +2798,8 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
                 vdrop_v=seg.vdrop_v,
                 vdrop_pct=seg.vdrop_pct,
                 iia_a=seg.iia_a if seg.iia_a > 0 else round(in_sample * 1.25, 2),
-                egc_material=seg.egc_material,
-                egc_gauge=seg.egc_gauge,
+                egc_material=(seg.egc_material if seg.egc_gauge else (data.sld_ac_egc_default[0] if data.sld_ac_egc_default else seg.egc_material)),
+                egc_gauge=(seg.egc_gauge if seg.egc_gauge else (data.sld_ac_egc_default[1] if data.sld_ac_egc_default else "")),
             )
             ac_segs.append(seg_copy)
     else:
@@ -2762,7 +2823,8 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
                 section_name=f"Inversor {inv.index} a {inv.ac_combiner_box}", in_a=i_cur, ft=ft_ac, fa=fa_ac, ic_a=ic_v,
                 cables_per_phase=1, material="Cu", gauge=inv.gauge_inv_to_box, length_m=inv.len_inv_to_box_m,
                 xl=xl1, r=r1, z=z1, vdrop_v=e1, vdrop_pct=p1, iia_a=round(i_cur * 1.25, 2),
-                egc_material="Cu", egc_gauge=_select_egc_nom_250_122(_select_commercial_breaker(i_cur * 1.25), "Cu"),
+                egc_material=(data.sld_ac_egc_map.get(inv.index) or data.sld_ac_egc_default or ("Cu", ""))[0],
+                egc_gauge=(data.sld_ac_egc_map.get(inv.index) or data.sld_ac_egc_default or ("", ""))[1] or _select_egc_nom_250_122(_select_commercial_breaker(i_cur * 1.25), (data.sld_ac_egc_map.get(inv.index) or data.sld_ac_egc_default or ("Cu", ""))[0]),
             ))
             xl2, r2, z2 = _lookup_xl_r_z(inv.gauge_box_to_panel, inv.material_box_to_panel)
             e2 = inv.vdrop_box_to_panel_v if inv.vdrop_box_to_panel_v > 0 else round(math.sqrt(3.0) * i_cur * z2 * (inv.len_box_to_panel_m / 1000.0), 2)
@@ -2771,7 +2833,8 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
                 section_name=f"{inv.ac_combiner_box} a {inv.target_panelboard}", in_a=i_cur, ft=ft_ac, fa=fa_ac, ic_a=ic_v,
                 cables_per_phase=1, material=inv.material_box_to_panel, gauge=inv.gauge_box_to_panel, length_m=inv.len_box_to_panel_m,
                 xl=xl2, r=r2, z=z2, vdrop_v=e2, vdrop_pct=p2, iia_a=round(i_cur * 1.25, 2),
-                egc_material="Al", egc_gauge=_select_egc_nom_250_122(_select_commercial_breaker(i_cur * 1.25), "Al"),
+                egc_material=(data.sld_ac_egc_map.get(inv.index) or data.sld_ac_egc_default or ("Al", ""))[0],
+                egc_gauge=(data.sld_ac_egc_map.get(inv.index) or data.sld_ac_egc_default or ("", ""))[1] or _select_egc_nom_250_122(_select_commercial_breaker(i_cur * 1.25), (data.sld_ac_egc_map.get(inv.index) or data.sld_ac_egc_default or ("Al", ""))[0]),
             ))
 
     seg0 = ac_segs[0]
@@ -2946,7 +3009,12 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         f"(Marca {data.ac_breaker_brand}) para cada inversor y punto de interconexión."
     )
     prot_rows = []
+    seen_prot = set()
     for seg in ac_segs:
+        pk = (seg.section_name.lower(), round(seg.in_a, 1))
+        if pk in seen_prot:
+            continue
+        seen_prot.add(pk)
         iia_s = seg.iia_a if seg.iia_a > 0 else round(seg.in_a * 1.25, 2)
         brk_s = _select_commercial_breaker(iia_s)
         prot_rows.append([seg.section_name, f"{seg.in_a:.2f}", "1.25", f"{iia_s:.2f}", f"{brk_s} A"])
@@ -2984,7 +3052,12 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         "se muestran en la siguiente tabla cumpliendo con los requerimientos según la norma NOM-001-SEDE-2012."
     )
     egc_rows = []
+    seen_egc = set()
     for seg in ac_segs:
+        ek = (seg.section_name.lower(), round(seg.in_a, 1))
+        if ek in seen_egc:
+            continue
+        seen_egc.add(ek)
         iia_s = seg.iia_a if seg.iia_a > 0 else round(seg.in_a * 1.25, 2)
         brk_s = _select_commercial_breaker(iia_s)
         egc_s = seg.egc_gauge if seg.egc_gauge else _select_egc_nom_250_122(brk_s, seg.egc_material)
@@ -3040,7 +3113,7 @@ def launch_gui() -> None:
     from tkinter import filedialog, messagebox
 
     root = tk.Tk()
-    root.title("PV Technical Report Generator v21 (NOM-001-SEDE-2012)")
+    root.title("PV Technical Report Generator v22 (NOM-001-SEDE-2012)")
     root.geometry("560x360")
     root.resizable(False, False)
 
