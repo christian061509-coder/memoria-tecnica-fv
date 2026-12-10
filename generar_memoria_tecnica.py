@@ -240,6 +240,7 @@ class PVProjectData:
     sld_ac_egc_map: Dict[int, Tuple[str, str]] = field(default_factory=dict)
     sld_ac_egc_default: Optional[Tuple[str, str]] = None
     sld_ac_egc_list: List[Tuple[str, str]] = field(default_factory=list)
+    sld_ac_egc_tiers: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     ac_temp_adder_c: float = 22.0
     ac_testimada_c: Optional[float] = None
     ac_ft: Optional[float] = None
@@ -750,7 +751,7 @@ def _extract_sld_spatial_items(pdf_path: str) -> List[Tuple[int, float, float, s
             p2, x2, y2, t2 = pg_its[idx_i + 1]
             if abs(y1 - y2) <= 15.0 and 0.0 <= (x2 - x1) <= 250.0:
                 comb = f"{t1} {t2}"
-                if re.search(r"GABINETE\s+CD\d+|I\d+-MPPT\d+-C\d+", comb, re.I):
+                if re.search(r"GABINETE\s+(?:CD|CA)\d+|I\d+-MPPT\d+-C\d+|(?:\bTF\b|Desnudo|Tierra|GND)[^\n]{0,25}(?:Cu|Al)|(?:Cu|Al)[^\n]{0,15}\d+(?:/0)?\s*(?:AWG|MCM)", comb, re.I):
                     extra.append((p1, x1, y1, comb))
     return raw_items + extra
 
@@ -913,6 +914,10 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
         sp_gauges: List[Tuple[int, float, float, str]] = []
         sp_invs: List[Tuple[int, float, float, int]] = []
         sp_tfs: List[Tuple[int, float, float, int]] = []
+        sp_ca_boxes: List[Tuple[int, float, float]] = []
+        sp_tableros: List[Tuple[int, float, float]] = []
+        sp_transf: List[Tuple[int, float, float]] = []
+        sp_intercon: List[Tuple[int, float, float]] = []
         sp_ac_egc: List[Tuple[int, float, float, str, str]] = []
 
         sp_strs_by_key: Dict[Tuple[int, str], Tuple[int, float, float, int, int, str, int]] = {}
@@ -934,11 +939,30 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                 sp_invs.append((p, x, y, int(m_iv.group(1))))
             for m_tf in re.finditer(r"\bTF\s*(\d+)\b", t, re.I):
                 sp_tfs.append((p, x, y, int(m_tf.group(1))))
-            if m_egc := re.search(r"(?:\(\s*\d*x?TF\s*\)|\bTF\b|Desnudo|Tierra|GND)[^\n]{0,30}?(Cu|Al)\s*[-:]?\s*(\d+(?:/0)?)(?:\s*(?:AWG|MCM|kcmil))?", t, re.I):
-                if not re.search(r"TF\d+", t, re.I):
-                    _eg_raw = m_egc.group(2).strip()
-                    _eg_fmt = f"{_eg_raw} MCM" if (_eg_raw.isdigit() and int(_eg_raw) >= 250) else f"{_eg_raw} AWG"
-                    sp_ac_egc.append((p, x, y, m_egc.group(1).capitalize(), _eg_fmt))
+            if re.search(r"(?:GABINETE|GAB\.?)\s*[-:]?\s*CA\s*-?\s*\d+", t, re.I):
+                sp_ca_boxes.append((p, x, y))
+            if re.search(r"\bTABLERO\b", t, re.I):
+                sp_tableros.append((p, x, y))
+            if re.search(r"\bTRANSFORMADOR\b", t, re.I):
+                sp_transf.append((p, x, y))
+            if re.search(r"PUNTO\s+DE\s+INTERCONEXI", t, re.I):
+                sp_intercon.append((p, x, y))
+            _egc_m1 = re.search(r"(?:\(\s*\d*x?TF\s*\)|\bT\.?F\.?\b|Desnudo|Tierra|GND|CPTE|PTE)[^\n]{0,35}?(Cu|Al)\s*[-:]?\s*#?(\d+(?:/0)?)(?:\s*(?:AWG|MCM|kcmil))?", t, re.I)
+            _egc_m2 = None if _egc_m1 else re.search(r"(?:\(\s*\d*x?TF\s*\)|\bT\.?F\.?\b|Desnudo|Tierra|GND)[^\n]{0,25}?#?(\d+(?:/0)?)\s*(?:AWG|MCM|kcmil)?\s*[-:]?\s*(Cu|Al)", t, re.I)
+            _egc_m3 = None if (_egc_m1 or _egc_m2) else re.search(r"\b(?:1x|1-)\s*(\d+(?:/0)?)\s*(?:AWG|MCM|kcmil)?\s*[-:]?\s*(Cu|Al)\b", t, re.I)
+            _valid_egc_g = {"14", "12", "10", "8", "6", "4", "3", "2", "1", "1/0", "2/0", "3/0", "4/0", "250", "300", "350", "400", "500", "600", "750", "1000"}
+            if _egc_m1 and not re.search(r"TF\d+", t, re.I) and _egc_m1.group(2).strip() in _valid_egc_g:
+                _eg_raw = _egc_m1.group(2).strip()
+                _eg_fmt = f"{_eg_raw} MCM" if (_eg_raw.isdigit() and int(_eg_raw) >= 250) else f"{_eg_raw} AWG"
+                sp_ac_egc.append((p, x, y, _egc_m1.group(1).capitalize(), _eg_fmt))
+            elif _egc_m2 and not re.search(r"TF\d+", t, re.I) and _egc_m2.group(1).strip() in _valid_egc_g:
+                _eg_raw = _egc_m2.group(1).strip()
+                _eg_fmt = f"{_eg_raw} MCM" if (_eg_raw.isdigit() and int(_eg_raw) >= 250) else f"{_eg_raw} AWG"
+                sp_ac_egc.append((p, x, y, _egc_m2.group(2).capitalize(), _eg_fmt))
+            elif _egc_m3 and not re.search(r"TF\d+", t, re.I) and _egc_m3.group(1).strip() in _valid_egc_g:
+                _eg_raw = _egc_m3.group(1).strip()
+                _eg_fmt = f"{_eg_raw} MCM" if (_eg_raw.isdigit() and int(_eg_raw) >= 250) else f"{_eg_raw} AWG"
+                sp_ac_egc.append((p, x, y, _egc_m3.group(2).capitalize(), _eg_fmt))
             elif m_leg := re.search(r"Cable\s+de\s+(aluminio|cobre)[^\n]{0,60}?Calibre\s*[:\-]?\s*(\d+(?:/0)?)\s*AWG", t, re.I):
                 leg_mat = "Al" if "alum" in m_leg.group(1).lower() else "Cu"
                 if data.sld_ac_egc_default is None:
@@ -1046,9 +1070,25 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
         for p, xe, ye, emat, eg in sp_ac_egc:
             if (emat, eg) not in data.sld_ac_egc_list:
                 data.sld_ac_egc_list.append((emat, eg))
-            invs_on_p = [iv for iv in sp_invs if iv[0] == p and (iv[2] - 7000.0) < ye < iv[2]]
-            if invs_on_p:
-                nearest_iv = min(invs_on_p, key=lambda iv: abs(xe - iv[1]))
+            invs_on_p = [iv for iv in sp_invs if iv[0] == p]
+            cas_on_p = [ca for ca in sp_ca_boxes if ca[0] == p]
+            tabs_on_p = [tb for tb in sp_tableros if tb[0] == p]
+            xfs_on_p = [xf for xf in sp_transf if xf[0] == p]
+            y_inv_min = min((iv[2] for iv in invs_on_p), default=99999.0)
+            y_ca_avg = (sum(ca[2] for ca in cas_on_p) / len(cas_on_p)) if cas_on_p else (y_inv_min - 200.0)
+            y_tab_avg = (sum(tb[2] for tb in tabs_on_p) / len(tabs_on_p)) if tabs_on_p else (y_ca_avg - 200.0)
+            y_xf_avg = (sum(xf[2] for xf in xfs_on_p) / len(xfs_on_p)) if xfs_on_p else -99999.0
+            if invs_on_p and cas_on_p and y_ca_avg < ye < y_inv_min + 50.0:
+                data.sld_ac_egc_tiers.setdefault("inv_to_ca", (emat, eg))
+            elif xfs_on_p and ye < y_xf_avg:
+                data.sld_ac_egc_tiers.setdefault("xfmr_to_poi", (emat, eg))
+            elif xfs_on_p and tabs_on_p and y_xf_avg <= ye <= y_tab_avg:
+                data.sld_ac_egc_tiers.setdefault("panel_to_xfmr", (emat, eg))
+            elif cas_on_p and ye <= y_ca_avg:
+                data.sld_ac_egc_tiers.setdefault("ca_to_panel", (emat, eg))
+            invs_above = [iv for iv in invs_on_p if (iv[2] - 7000.0) < ye < iv[2]]
+            if invs_above:
+                nearest_iv = min(invs_above, key=lambda iv: abs(xe - iv[1]))
                 if abs(xe - nearest_iv[1]) < 2500.0 and nearest_iv[3] not in data.sld_ac_egc_map:
                     data.sld_ac_egc_map[nearest_iv[3]] = (emat, eg)
             if data.sld_ac_egc_default is None:
@@ -2945,8 +2985,8 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
                 vdrop_v=seg.vdrop_v,
                 vdrop_pct=seg.vdrop_pct,
                 iia_a=seg.iia_a if seg.iia_a > 0 else round(in_sample * 1.25, 2),
-                egc_material=(seg.egc_material if seg.egc_gauge else (data.sld_ac_egc_default[0] if data.sld_ac_egc_default else seg.egc_material)),
-                egc_gauge=(seg.egc_gauge if seg.egc_gauge else (data.sld_ac_egc_default[1] if data.sld_ac_egc_default else "")),
+                egc_material=seg.egc_material,
+                egc_gauge=seg.egc_gauge,
                 breaker_a=seg.breaker_a,
             )
             ac_segs.append(seg_copy)
@@ -2984,6 +3024,34 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
                 egc_material=(data.sld_ac_egc_map.get(inv.index) or data.sld_ac_egc_default or ("Al", ""))[0],
                 egc_gauge=(data.sld_ac_egc_map.get(inv.index) or data.sld_ac_egc_default or ("", ""))[1] or _select_egc_nom_250_122(_select_commercial_breaker(i_cur * 1.25), (data.sld_ac_egc_map.get(inv.index) or data.sld_ac_egc_default or ("Al", ""))[0]),
             ))
+
+    # Apply Single-Line Diagram AC grounding (SLD priority over Excel/Cu default)
+    _sld_default_mat = data.sld_ac_egc_default[0] if data.sld_ac_egc_default else ""
+    if data.sld_ac_egc_tiers or data.sld_ac_egc_default:
+        for _seg in ac_segs:
+            _sn = _seg.section_name.lower()
+            _tier_pair = None
+            if "transformador a " in _sn:
+                _tier_pair = data.sld_ac_egc_tiers.get("xfmr_to_poi")
+            elif "a transformador" in _sn:
+                _tier_pair = data.sld_ac_egc_tiers.get("panel_to_xfmr") or data.sld_ac_egc_tiers.get("ca_to_panel")
+            elif re.match(r"^inversor\s+\d+\s+a\s+", _sn):
+                _tier_pair = data.sld_ac_egc_tiers.get("inv_to_ca")
+                if _tier_pair is None:
+                    if _m_inv_n := re.match(r"^inversor\s+(\d+)\b", _sn):
+                        _tier_pair = data.sld_ac_egc_map.get(int(_m_inv_n.group(1)))
+            elif "gabinete ca" in _sn:
+                _tier_pair = data.sld_ac_egc_tiers.get("ca_to_panel")
+            if _tier_pair is not None:
+                _seg.egc_material, _seg.egc_gauge = _tier_pair
+            elif not _seg.egc_gauge and _sld_default_mat:
+                _seg.egc_material = _sld_default_mat
+                _brk_t = _seg.breaker_a if getattr(_seg, "breaker_a", 0) > 0 else _select_commercial_breaker(_seg.iia_a if _seg.iia_a > 0 else _seg.in_a * 1.25)
+                _seg.egc_gauge = _select_egc_nom_250_122(_brk_t, _sld_default_mat)
+            elif _sld_default_mat and _seg.egc_material.lower() != _sld_default_mat.lower() and data.sld_ac_egc_tiers:
+                _seg.egc_material = _sld_default_mat
+                _brk_t = _seg.breaker_a if getattr(_seg, "breaker_a", 0) > 0 else _select_commercial_breaker(_seg.iia_a if _seg.iia_a > 0 else _seg.in_a * 1.25)
+                _seg.egc_gauge = _select_egc_nom_250_122(_brk_t, _sld_default_mat)
 
     seg0 = ac_segs[0]
     ic_ac_sample = seg0.ic_a if seg0.ic_a > 0 else round(in_sample / (ft_ac * fa_ac), 2)
@@ -3261,7 +3329,7 @@ def launch_gui() -> None:
     from tkinter import filedialog, messagebox
 
     root = tk.Tk()
-    root.title("PV Technical Report Generator v24 (NOM-001-SEDE-2012)")
+    root.title("PV Technical Report Generator v25 (NOM-001-SEDE-2012)")
     root.geometry("560x360")
     root.resizable(False, False)
 
