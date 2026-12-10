@@ -32,7 +32,7 @@ from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT, WD_TAB_LEADER
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
-from docx.shared import Cm, Pt, RGBColor
+from docx.shared import Inches, Cm, Pt, RGBColor
 from pypdf import PdfReader
 
 try:
@@ -260,7 +260,15 @@ def _extract_pdf_text(pdf_path: str) -> str:
 
 
 def _to_float(val: str) -> float:
-    return float(val.replace(",", ".").strip())
+    s = val.strip()
+    if "," in s and "." in s:
+        s = s.replace(",", "")
+    elif "," in s:
+        if re.fullmatch(r"-?\d{1,3}(?:,\d{3})+", s):
+            s = s.replace(",", "")
+        else:
+            s = s.replace(",", ".")
+    return float(s)
 
 
 def parse_excel_workbook(excel_path: str, data: PVProjectData) -> None:
@@ -527,11 +535,10 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
 
     # --- Parse AC calculation rows from Excel/PDF if present (tab-aware & line-by-line) ---
     ac_core_pat = re.compile(
-        r"(?:Si|No)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(0[\.,]\d+|1(?:[\.,]0+)?)\s+\d+\s+"
+        r"(?:Si|No)\s+(?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?\s+((?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?)\s+((?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?)\s+(0[\.,]\d+|1(?:[\.,]0+)?)\s+\d+\s+"
         r"(1(?:[\.,]0+)?|0[\.,]\d+)\s+(\d+)\s+"
-        r"(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(?:75|90)\s+(\S+)\s+(\S+)\s+\d+\s+(\d+(?:[\.,]\d+)?)\s+"
-        r"(?:Conduit|Charola|Tuber[ií]a)[^\n]*?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)%?"
-        r"(?:[^\n]*?\s+(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(\d+(?:/0)?))?",
+        r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?)\s+(Cu|Al)\s+(?:75|90)\s+(\S+)\s+(\S+)\s+\d+\s+((?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?)\s+"
+        r"(?:Conduit|Charola|Tuber[ií]a)[^\n]*?\s+((?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?)\s+((?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?)\s+((?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?)\s+((?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?)\s+((?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?)%?",
         re.I,
     )
     seen_ac_keys: set = set()
@@ -550,7 +557,7 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
             if tab_cells and not re.fullmatch(r"[\d\.,]+", tab_cells[0]):
                 sec_lbl = tab_cells[0]
             for tc in reversed(tab_cells[1:]):
-                if re.fullmatch(r"\d+(?:[\.,]\d+)?", tc):
+                if re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?", tc):
                     in_row_v = _to_float(tc)
                     break
             for tc in tab_cells[1:]:
@@ -559,7 +566,7 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
                     break
         if not sec_lbl:
             if m_pre := re.search(
-                r"^(.*?)\s+(?:0[\.,]\d+|1(?:[\.,]0+)?)\s+(\d+(?:[\.,]\d+)?)\s+\d+(?:[\.,]\d+)?\s+\dF\s*-\s*\dH\s+(\d+(?:[\.,]\d+)?)",
+                r"^(.*?)\s+(?:0[\.,]\d+|1(?:[\.,]0+)?)\s+(\d+(?:[\.,]\d+)?)\s+(?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?\s+\dF\s*-\s*\dH\s+((?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?)",
                 prefix_ac,
                 re.I,
             ):
@@ -594,11 +601,27 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
         z_v = _to_float(m_ac.group(13))
         e_v = _to_float(m_ac.group(14))
         pct_v = _to_float(m_ac.group(15))
-        iia_v = _to_float(m_ac.group(16)) if m_ac.group(16) else 0.0
-        egc_mat = (m_ac.group(17) or mat_v).strip()
-        egc_g = (m_ac.group(18) or "6").strip()
-        if "AWG" not in egc_g.upper() and "MCM" not in egc_g.upper() and "KCMIL" not in egc_g.upper():
-            egc_g = f"{egc_g} AWG"
+        tail_ac = ln_ac[m_ac.end():].strip()
+        iia_v = 0.0
+        if m_iia_tail := re.search(r"(\d{1,3}(?:,\d{3})+(?:[\.,]\d+)?|\d+(?:[\.,]\d+)?)\s*(?:A\b)?", tail_ac):
+            cand_iia = _to_float(m_iia_tail.group(1))
+            in_chk = in_row_v if in_row_v > 0 else (ic_v * ft_v * fa_v)
+            if in_chk <= 0 or abs(cand_iia - in_chk * 1.25) <= max(2.0, in_chk * 0.05):
+                iia_v = cand_iia
+        egc_mat = ""
+        egc_g_raw = ""
+        if m_egc1 := re.search(r"\b(Cu|Al)\s*[-:]?\s*(\d+(?:/0)?)(?:\s*(?:AWG|MCM|kcmil))?\b", tail_ac, re.I):
+            egc_mat = m_egc1.group(1).capitalize()
+            egc_g_raw = m_egc1.group(2).strip()
+        elif m_egc2 := re.search(r"\b(\d+(?:/0)?)\s*(?:AWG|MCM|kcmil)?\s*[-:]?\s*(Cu|Al)\b", tail_ac, re.I):
+            egc_g_raw = m_egc2.group(1).strip()
+            egc_mat = m_egc2.group(2).capitalize()
+        if not egc_mat:
+            egc_mat = mat_v
+        if egc_g_raw:
+            egc_g = f"{egc_g_raw} MCM" if (egc_g_raw.isdigit() and int(egc_g_raw) >= 250) else f"{egc_g_raw} AWG"
+        else:
+            egc_g = ""
 
         if data.ac_ft is None:
             data.ac_temp_adder_c = adder_v
@@ -867,6 +890,7 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
         sp_lens: List[Tuple[int, float, float, float]] = []
         sp_gauges: List[Tuple[int, float, float, str]] = []
         sp_invs: List[Tuple[int, float, float, int]] = []
+        sp_tfs: List[Tuple[int, float, float, int]] = []
         sp_ac_egc: List[Tuple[int, float, float, str, str]] = []
 
         sp_strs_by_key: Dict[Tuple[int, str], Tuple[int, float, float, int, int, str, int]] = {}
@@ -886,9 +910,15 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                 sp_gauges.append((p, x, y, f"{m_g.group(1)} AWG"))
             if m_iv := re.fullmatch(r"INVERSOR\s+(\d+)", t.strip(), re.I):
                 sp_invs.append((p, x, y, int(m_iv.group(1))))
-            if m_egc := re.search(r"(?:1\s*\([^)]*TF[^)]*\)[^\n]*?|Desnudo[-\s]+)(Cu|Al)[-\s]+(\d+(?:/0)?)\s*AWG", t, re.I):
+            for m_tf in re.finditer(r"\bTF\s*(\d+)\b", t, re.I):
+                sp_tfs.append((p, x, y, int(m_tf.group(1))))
+            if m_egc := re.search(r"(?:\(\s*\d*x?TF\s*\)|\bTF\b|Desnudo)[^\n]{0,25}?(Cu|Al)\s*[-:]?\s*(\d+(?:/0)?)\s*AWG", t, re.I):
                 if not re.search(r"TF\d+", t, re.I):
                     sp_ac_egc.append((p, x, y, m_egc.group(1).capitalize(), f"{m_egc.group(2)} AWG"))
+            elif m_leg := re.search(r"Cable\s+de\s+(aluminio|cobre)[^\n]{0,60}?Calibre\s*[:\-]?\s*(\d+(?:/0)?)\s*AWG", t, re.I):
+                leg_mat = "Al" if "alum" in m_leg.group(1).lower() else "Cu"
+                if data.sld_ac_egc_default is None:
+                    data.sld_ac_egc_default = (leg_mat, f"{m_leg.group(2)} AWG")
         sp_strs = list(sp_strs_by_key.values())
         # Fallback if GABINETE and CD# are split into separate text objects
         if not sp_boxes:
@@ -937,7 +967,21 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                 dist_fn = lambda b: abs(b[2] - ys) + 0.15 * abs(b[1] - xs)
             yb_ref = ys - 3200.0
             if cand_b:
-                nb = min(cand_b, key=dist_fn)
+                # Priority 1: Match TF# on the string's wire to Gabinete CD# inside this inverter's owned boxes
+                matched_box = None
+                cand_tf = [tf for tf in sp_tfs if tf[0] == p and (ys - 1200.0) < tf[2] < ys and abs(tf[1] - xs) < 80.0]
+                if cand_tf:
+                    best_tf = min(cand_tf, key=lambda tf: abs(tf[1] - xs) + 0.1 * (ys - tf[2]))
+                    target_bname = f"Gabinete CD{best_tf[3]}"
+                    for b in cand_b:
+                        if b[3] == target_bname:
+                            matched_box = b
+                            break
+                    if matched_box is None:
+                        near_same_tf = [b for b in sp_boxes if b[0] == p and b[3] == target_bname and dist_fn(b) < 250.0]
+                        if near_same_tf:
+                            matched_box = min(near_same_tf, key=dist_fn)
+                nb = matched_box if matched_box is not None else min(cand_b, key=dist_fn)
                 sld_box_map[key_st] = nb[3]
                 yb_ref = nb[2]
 
@@ -1276,6 +1320,10 @@ def _add_inverter_string_table(doc: Document, inv_idx: int, st_list: List[String
     table = doc.add_table(rows=total_rows, cols=6)
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = False
+    _col_widths = [Inches(0.38), Inches(1.22), Inches(1.22), Inches(1.22), Inches(1.22), Inches(1.22)]
+    for _ci, _cw in enumerate(_col_widths):
+        table.columns[_ci].width = _cw
 
     # Header row (merge col 0 vertically with data rows)
     for c_idx, label in enumerate(headers):
@@ -1311,14 +1359,22 @@ def _add_inverter_string_table(doc: Document, inv_idx: int, st_list: List[String
             _apply_font(p.add_run(val), 9.0)
 
     # Merge left column (col 0) from row 0 through last data row and label "Inversor N"
+    for _ri in range(total_rows):
+        for _ci, _cw in enumerate(_col_widths):
+            if _ci < len(table.rows[_ri].cells):
+                table.rows[_ri].cells[_ci].width = _cw
+    if len(st_list) == 1:
+        table.rows[1].height = Inches(0.38)
     inv_cell = table.cell(0, 0).merge(table.cell(len(st_list), 0))
+    inv_cell.width = _col_widths[0]
     inv_cell.text = ""
     inv_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
     _set_cell_text_direction_vertical(inv_cell)
+    _set_cell_padding(inv_cell, top=40, bottom=40, left=25, right=25)
     _set_cell_fill(inv_cell, RESULT_BOX_HEX)
     p_inv = inv_cell.paragraphs[0]
     p_inv.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _apply_font(p_inv.add_run(f"Inversor {inv_idx}"), 9.5, bold=False, color=DARK_SLATE)
+    _apply_font(p_inv.add_run(f"Inversor {inv_idx}"), 9.0, bold=False, color=DARK_SLATE)
 
     # Bottom summary row: "Pmáx instalada [kWp]"
     sum_row = table.rows[total_rows - 1]
@@ -1359,6 +1415,10 @@ def _add_inverter_dc_protection_table(
     table = doc.add_table(rows=1 + len(st_list), cols=6)
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = False
+    _p_col_widths = [Inches(0.38), Inches(1.22), Inches(1.22), Inches(1.22), Inches(1.22), Inches(1.22)]
+    for _ci, _cw in enumerate(_p_col_widths):
+        table.columns[_ci].width = _cw
 
     for c_idx, label in enumerate(headers):
         cell = table.rows[0].cells[c_idx]
@@ -1384,14 +1444,21 @@ def _add_inverter_dc_protection_table(
             p.alignment = WD_ALIGN_PARAGRAPH.CENTER
             _apply_font(p.add_run(val), 9.0)
 
+    for _ri in range(1 + len(st_list)):
+        for _ci, _cw in enumerate(_p_col_widths):
+            table.rows[_ri].cells[_ci].width = _cw
+    if len(st_list) == 1:
+        table.rows[1].height = Inches(0.38)
     inv_cell = table.cell(0, 0).merge(table.cell(len(st_list), 0))
+    inv_cell.width = _p_col_widths[0]
     inv_cell.text = ""
     inv_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
     _set_cell_text_direction_vertical(inv_cell)
+    _set_cell_padding(inv_cell, top=40, bottom=40, left=25, right=25)
     _set_cell_fill(inv_cell, RESULT_BOX_HEX)
     p_inv = inv_cell.paragraphs[0]
     p_inv.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _apply_font(p_inv.add_run(f"Inversor {inv_idx}"), 9.5, bold=False, color=DARK_SLATE)
+    _apply_font(p_inv.add_run(f"Inversor {inv_idx}"), 9.0, bold=False, color=DARK_SLATE)
 
     p_cap = doc.add_paragraph()
     p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -3113,7 +3180,7 @@ def launch_gui() -> None:
     from tkinter import filedialog, messagebox
 
     root = tk.Tk()
-    root.title("PV Technical Report Generator v22 (NOM-001-SEDE-2012)")
+    root.title("PV Technical Report Generator v23 (NOM-001-SEDE-2012)")
     root.geometry("560x360")
     root.resizable(False, False)
 
