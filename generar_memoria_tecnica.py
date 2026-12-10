@@ -121,6 +121,7 @@ class StringInfo:
 class ACSegmentInfo:
     section_name: str
     in_a: float = 0.0
+    voltage_v: float = 0.0
     ft: float = 0.71
     fa: float = 0.80
     ic_a: float = 0.0
@@ -502,28 +503,47 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
                 if s.len_array_to_box_m <= 0:
                     _apply_dc_length(s, s.dc_wire_gauge, fallback_len, data)
 
-    # --- Parse AC calculation rows from Excel/PDF if present ---
-    ac_pat = re.compile(
-        r"(?:([^\n]{3,110}?)\s+0[\.,]\d+\s+\d+(?:[\.,]\d+)?\s+\d+(?:[\.,]\d+)?\s+\dF-\dH\s+(\d+(?:[\.,]\d+)?)[^\n]{0,40}?)?"
-        r"(?:Si|No)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(0[\.,]\d+)\s+\d+\s+"
+    # --- Parse AC calculation rows from Excel/PDF if present (line-by-line for full section fidelity) ---
+    ac_core_pat = re.compile(
+        r"(?:Si|No)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(0[\.,]\d+|1(?:[\.,]0+)?)\s+\d+\s+"
         r"(1(?:[\.,]0+)?|0[\.,]\d+)\s+(\d+)\s+"
         r"(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(?:75|90)\s+(\S+)\s+(\S+)\s+\d+\s+(\d+(?:[\.,]\d+)?)\s+"
         r"(?:Conduit|Charola|Tuber[ií]a)[^\n]*?\s+(0[\.,]\d+)\s+(0[\.,]\d+)\s+(0[\.,]\d+)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)%?"
         r"(?:[^\n]*?Interruptor[^\n]*?\s+(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(\S+))?",
         re.I,
     )
-    for m_ac in ac_pat.finditer(norm_text):
-        sec_lbl = (m_ac.group(1) or "").strip()
-        sec_lbl = re.sub(r"\s+\d+(?:[\.,]\d+)?\s+\d{3}\b.*$", "", sec_lbl).strip()
-        in_row_v = _to_float(m_ac.group(2)) if m_ac.group(2) else 0.0
-        adder_v = _to_float(m_ac.group(3))
-        test_v = _to_float(m_ac.group(4))
-        ft_v = _to_float(m_ac.group(5))
-        fa_v = _to_float(m_ac.group(6))
-        cables_v = int(_to_float(m_ac.group(7)) or 1)
-        ic_v = _to_float(m_ac.group(8))
-        mat_v = m_ac.group(9).strip()
-        g_used = m_ac.group(11).strip()
+    for ln_ac in norm_text.splitlines():
+        m_ac = ac_core_pat.search(ln_ac)
+        if not m_ac:
+            continue
+        prefix_ac = ln_ac[:m_ac.start()].strip()
+        sec_lbl = ""
+        in_row_v = 0.0
+        volt_row_v = 0.0
+        if m_pre := re.search(
+            r"^(.*?)\s+(?:0[\.,]\d+|1(?:[\.,]0+)?)\s+(\d+(?:[\.,]\d+)?)\s+\d+(?:[\.,]\d+)?\s+\dF\s*-\s*\dH\s+(\d+(?:[\.,]\d+)?)",
+            prefix_ac,
+            re.I,
+        ):
+            sec_lbl = m_pre.group(1).strip()
+            volt_row_v = _to_float(m_pre.group(2))
+            in_row_v = _to_float(m_pre.group(3))
+        elif prefix_ac:
+            # Strip trailing numeric/system columns if fp/voltage layout differs
+            sec_lbl = re.split(r"\s+(?:0[\.,]\d+|1(?:[\.,]0+)?)\s+\d{3}\b|\s+\dF\s*-\s*\dH\b", prefix_ac, maxsplit=1, flags=re.I)[0].strip()
+            if m_in_p := re.search(r"\dF\s*-\s*\dH\s+(\d+(?:[\.,]\d+)?)", prefix_ac, re.I):
+                in_row_v = _to_float(m_in_p.group(1))
+            if m_vp := re.search(r"\b(120|127|208|220|240|277|440|480)\b", prefix_ac):
+                volt_row_v = float(m_vp.group(1))
+
+        adder_v = _to_float(m_ac.group(1))
+        test_v = _to_float(m_ac.group(2))
+        ft_v = _to_float(m_ac.group(3))
+        fa_v = _to_float(m_ac.group(4))
+        cables_v = int(_to_float(m_ac.group(5)) or 1)
+        ic_v = _to_float(m_ac.group(6))
+        mat_v = m_ac.group(7).strip()
+        g_used = m_ac.group(9).strip()
         up_g = g_used.upper()
         if "AWG" not in up_g and "KCMIL" not in up_g and "MCM" not in up_g:
             g_num_m = re.fullmatch(r"(\d+)", g_used)
@@ -531,16 +551,16 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
                 g_used = f"{g_used} MCM"
             else:
                 g_used = f"{g_used} AWG"
-        len_v = _to_float(m_ac.group(12))
-        xl_v = _to_float(m_ac.group(13))
-        r_v = _to_float(m_ac.group(14))
-        z_v = _to_float(m_ac.group(15))
-        e_v = _to_float(m_ac.group(16))
-        pct_v = _to_float(m_ac.group(17))
-        iia_v = _to_float(m_ac.group(18)) if m_ac.group(18) else 0.0
-        egc_mat = (m_ac.group(19) or mat_v).strip()
-        egc_g = (m_ac.group(20) or "6").strip()
-        if "AWG" not in egc_g.upper():
+        len_v = _to_float(m_ac.group(10))
+        xl_v = _to_float(m_ac.group(11))
+        r_v = _to_float(m_ac.group(12))
+        z_v = _to_float(m_ac.group(13))
+        e_v = _to_float(m_ac.group(14))
+        pct_v = _to_float(m_ac.group(15))
+        iia_v = _to_float(m_ac.group(16)) if m_ac.group(16) else 0.0
+        egc_mat = (m_ac.group(17) or mat_v).strip()
+        egc_g = (m_ac.group(18) or "6").strip()
+        if "AWG" not in egc_g.upper() and "MCM" not in egc_g.upper() and "KCMIL" not in egc_g.upper():
             egc_g = f"{egc_g} AWG"
 
         if data.ac_ft is None:
@@ -554,7 +574,7 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
         in_est = round(in_row_v, 2) if in_row_v > 0 else (round(ic_v * ft_v * fa_v, 2) if ic_v > 0 else 0.0)
         data.ac_segments.append(
             ACSegmentInfo(
-                section_name=sec_lbl, in_a=in_est, ft=ft_v, fa=fa_v, ic_a=ic_v,
+                section_name=sec_lbl, in_a=in_est, voltage_v=volt_row_v, ft=ft_v, fa=fa_v, ic_a=ic_v,
                 cables_per_phase=cables_v, material=mat_v, gauge=g_used, length_m=len_v,
                 xl=xl_v, r=r_v, z=z_v, vdrop_v=e_v, vdrop_pct=pct_v,
                 iia_a=iia_v, egc_material=egc_mat, egc_gauge=egc_g,
@@ -598,19 +618,33 @@ def _apply_dc_length(st: StringInfo, gauge: str, length_m: float, data: PVProjec
 
 
 def _extract_sld_spatial_items(pdf_path: str) -> List[Tuple[int, float, float, str]]:
-    """Extracts (page_idx, x, y, text) items from an SLD PDF using pypdf visitor_text."""
-    items: List[Tuple[int, float, float, str]] = []
+    """Extracts (page_idx, x, y, text) items from an SLD PDF, merging split chunks on the same line."""
+    raw_items: List[Tuple[int, float, float, str]] = []
     try:
         reader = PdfReader(pdf_path)
         for p_idx, page in enumerate(reader.pages):
             def _visitor(text, cm, tm, fontDict, fontSize):
                 t = (text or "").strip()
                 if t:
-                    items.append((p_idx, float(tm[4]), float(tm[5]), t))
+                    raw_items.append((p_idx, float(tm[4]), float(tm[5]), t))
             page.extract_text(visitor_text=_visitor)
     except Exception:
         pass
-    return items
+    if not raw_items:
+        return raw_items
+
+    # Keep exact raw_items intact, and append merged adjacent pairs only for split GABINETE+CD# or I#-MPPT#+C#
+    extra: List[Tuple[int, float, float, str]] = []
+    for p_idx in sorted(set(it[0] for it in raw_items)):
+        pg_its = sorted([it for it in raw_items if it[0] == p_idx], key=lambda it: (-round(it[2] / 8.0), it[1]))
+        for idx_i in range(len(pg_its) - 1):
+            p1, x1, y1, t1 = pg_its[idx_i]
+            p2, x2, y2, t2 = pg_its[idx_i + 1]
+            if abs(y1 - y2) <= 15.0 and 0.0 <= (x2 - x1) <= 250.0:
+                comb = f"{t1} {t2}"
+                if re.search(r"GABINETE\s+CD\d+|I\d+-MPPT\d+-C\d+", comb, re.I):
+                    extra.append((p1, x1, y1, comb))
+    return raw_items + extra
 
 
 def _cd_box_sort_key(box_name: str) -> Tuple[int, str]:
@@ -776,6 +810,12 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                 sp_boxes.append((p, x, y, f"Gabinete CD{int(m_box.group(1))}"))
             if m_st := re.search(r"\bI(\d+)\s*-\s*MPPT(\d+)\s*-\s*C(\d+)\s*-\s*M\d+\s*:\s*(\d+)", t, re.I):
                 sp_strs.append((p, x, y, int(m_st.group(1)), int(m_st.group(2)), f"C{m_st.group(3)}", int(m_st.group(4))))
+            if m_len := re.search(r"L\s*=\s*(\d+(?:[\.,]\d+)?)\s*m\b", t, re.I):
+                sp_lens.append((p, x, y, _to_float(m_len.group(1))))
+            if m_g := re.search(r"PV\s*wire[^\n]*?-(\d+(?:/0)?)\s*AWG", t, re.I):
+                sp_gauges.append((p, x, y, f"{m_g.group(1)} AWG"))
+            if m_iv := re.fullmatch(r"INVERSOR\s+(\d+)", t.strip(), re.I):
+                sp_invs.append((p, x, y, int(m_iv.group(1))))
         # Fallback if GABINETE and CD# are split into separate text objects or strings omit -M1:XX
         if not sp_boxes:
             for p, x, y, t in spatial_items:
@@ -783,14 +823,8 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                     sp_boxes.append((p, x, y, f"Gabinete CD{int(m_cd.group(1))}"))
         if not sp_strs:
             for p, x, y, t in spatial_items:
-                if m_st2 := re.search(r"\bI(\d+)\s*-\s*MPPT(\d+)\s*-\s*C(\d+)\b", t, re.I):
-                    sp_strs.append((p, x, y, int(m_st2.group(1)), int(m_st2.group(2)), f"C{m_st2.group(3)}", 0))
-            if m_len := re.search(r"L\s*=\s*(\d+(?:[\.,]\d+)?)\s*m\b", t, re.I):
-                sp_lens.append((p, x, y, _to_float(m_len.group(1))))
-            if m_g := re.search(r"PV\s*wire[^\n]*?-(\d+(?:/0)?)\s*AWG", t, re.I):
-                sp_gauges.append((p, x, y, f"{m_g.group(1)} AWG"))
-            if m_iv := re.fullmatch(r"INVERSOR\s+(\d+)", t.strip(), re.I):
-                sp_invs.append((p, x, y, int(m_iv.group(1))))
+                if m_st2 := re.search(r"\bI(\d+)\s*-\s*(?:MPPT(\d+)\s*-\s*)?C(\d+)\b", t, re.I):
+                    sp_strs.append((p, x, y, int(m_st2.group(1)), int(m_st2.group(2) or m_st2.group(3)), f"C{m_st2.group(3)}", 0))
 
         for p, xs, ys, inv_n, mppt_n, cid, mod_n in sp_strs:
             key_st = (inv_n, cid)
@@ -2625,6 +2659,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             seg_copy = ACSegmentInfo(
                 section_name=seg.section_name,
                 in_a=seg.in_a if seg.in_a > 0 else in_sample,
+                voltage_v=seg.voltage_v,
                 ft=seg.ft if seg.ft > 0 else ft_ac,
                 fa=seg.fa if seg.fa > 0 else fa_ac,
                 ic_a=seg.ic_a if seg.ic_a > 0 else round(in_sample / ((seg.ft or ft_ac) * (seg.fa or fa_ac)), 2),
@@ -2798,7 +2833,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     )
     ac_rows = [
         [
-            seg.section_name, f"{seg.in_a:.2f}", f"{data.inverter_ac_voltage:.0f}",
+            seg.section_name, f"{seg.in_a:.2f}", f"{(seg.voltage_v if seg.voltage_v > 0 else data.inverter_ac_voltage):.0f}",
             f"{seg.xl:.3f}", f"{seg.r:.3f}", f"{seg.z:.3f}",
             f"{seg.length_m:.2f}", f"{seg.vdrop_v:.2f}", f"{seg.vdrop_pct:.2f}%",
         ]
