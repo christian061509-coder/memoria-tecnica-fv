@@ -604,7 +604,11 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
             data.project_name = candidate
     if m := re.search(r"(\d{2,4}-[A-Z0-9\-]+)", text):
         data.project_code = m.group(1).strip()
-    if m := re.search(r"Coordenadas(?:\s*geogr[aá]ficas)?\s*[:\-]?\s*(-?\d{1,2}[\.,]\d{3,})[\s,;]+(-?\d{2,3}[\.,]\d{3,})", text, re.I):
+    if m := re.search(
+        r"Coordenadas(?:\s*geogr[aá]ficas)?\s*[:\-]?\s*(?:[^\d\-\n]{0,30}\n)?\s*(-?\d{1,2}[\.,]\d{3,})\s*°?\s*[NS]?[\s,;]+(-?\d{2,3}[\.,]\d{3,})\s*°?\s*[EW]?",
+        text,
+        re.I,
+    ):
         data.coordinates = f"{m.group(1).replace(',', '.')}, {m.group(2).replace(',', '.')}"
     else:
         lat_m = re.search(r"Latitud\s*[:\-]?\s*(-?\d{1,2}[\.,]\d{3,})", text, re.I)
@@ -655,19 +659,37 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
         data.inverter_ac_voltage = volts_inv[0]
     if currs_inv:
         data.inverter_max_ac_current = currs_inv[0]
-    if len(models_inv) > 1:
-        seen_m = set()
-        for idx_m, mod_m in enumerate(models_inv):
-            if mod_m in seen_m:
-                continue
-            seen_m.add(mod_m)
-            data.inverter_models_list.append({
-                "brand": brands_inv[idx_m] if idx_m < len(brands_inv) else data.inverter_brand,
-                "model": mod_m,
-                "power_kw": pows_inv[idx_m] if idx_m < len(pows_inv) else data.inverter_power_kw,
-                "ac_voltage": volts_inv[idx_m] if idx_m < len(volts_inv) else data.inverter_ac_voltage,
-                "max_ac_current": currs_inv[idx_m] if idx_m < len(currs_inv) else data.inverter_max_ac_current,
-            })
+    # Also scan INVERSOR ELÉCTRICO | MARCA: ... | MODELO: ... blocks in SLD
+    inv_blocks = re.findall(r"INVERSOR\s+EL[EÉ]CTRICO\s*\|\s*MARCA:\s*([^\|\n]+?)\s*\|\s*MODELO:\s*([^\|\n]+?)(?:\s*\||\n|$)", text, re.I)
+    if inv_blocks:
+        counts_im: Dict[Tuple[str, str], int] = {}
+        for br_b, mod_b in inv_blocks:
+            key_im = (br_b.strip(), mod_b.strip())
+            counts_im[key_im] = counts_im.get(key_im, 0) + 1
+        if len(counts_im) > 1:
+            for idx_im, ((br_b, mod_b), qty_b) in enumerate(counts_im.items()):
+                data.inverter_models_list.append({
+                    "qty": qty_b,
+                    "brand": br_b,
+                    "model": mod_b,
+                    "power_kw": pows_inv[idx_im] if idx_im < len(pows_inv) else data.inverter_power_kw,
+                    "ac_voltage": volts_inv[idx_im] if idx_im < len(volts_inv) else data.inverter_ac_voltage,
+                    "max_ac_current": currs_inv[idx_im] if idx_im < len(currs_inv) else data.inverter_max_ac_current,
+                })
+    if not data.inverter_models_list and len(models_inv) > 1:
+        counts_m: Dict[str, int] = {}
+        for mod_m in models_inv:
+            counts_m[mod_m] = counts_m.get(mod_m, 0) + 1
+        if len(counts_m) > 1:
+            for idx_m, (mod_m, qty_m) in enumerate(counts_m.items()):
+                data.inverter_models_list.append({
+                    "qty": qty_m,
+                    "brand": brands_inv[idx_m] if idx_m < len(brands_inv) else data.inverter_brand,
+                    "model": mod_m,
+                    "power_kw": pows_inv[idx_m] if idx_m < len(pows_inv) else data.inverter_power_kw,
+                    "ac_voltage": volts_inv[idx_m] if idx_m < len(volts_inv) else data.inverter_ac_voltage,
+                    "max_ac_current": currs_inv[idx_m] if idx_m < len(currs_inv) else data.inverter_max_ac_current,
+                })
 
     # DC protection specs
     if m := re.search(r"I1-2P\(F\)-(\d+A).*?\s+(\d+\s*A)\s+\d+\s*kA\s+\d+\s*Vcd\s+([A-Za-z0-9]+)\s+([A-Za-z0-9\-]+)", text):
@@ -683,6 +705,40 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
     if "TABLERO GENERAL TRANSPORTE" in text.upper():
         panelboards.append("Tablero General Transporte")
     data.existing_panelboards = list(dict.fromkeys(panelboards))
+
+    # Map Gabinete CD#, SLD lengths, and gauges from SLD text to strings
+    sld_lines = text.splitlines()
+    cur_cd_box = ""
+    sld_box_map: Dict[Tuple[int, str], str] = {}
+    sld_len_map: Dict[Tuple[int, str], float] = {}
+    sld_gauge_map: Dict[Tuple[int, str], str] = {}
+    for idx_l, ln in enumerate(sld_lines):
+        if m_box := re.search(r"GABINETE\s+(CD\d+)", ln, re.I):
+            cur_cd_box = f"Gabinete {m_box.group(1).upper()}"
+        if m_st := re.search(r"I(\d+)-MPPT(\d+)-C(\d+)-M1:(\d+)", ln, re.I):
+            key_st = (int(m_st.group(1)), f"C{m_st.group(3)}")
+            if cur_cd_box and key_st not in sld_box_map:
+                sld_box_map[key_st] = cur_cd_box
+            win_txt = "\n".join(sld_lines[max(0, idx_l - 6):min(len(sld_lines), idx_l + 11)])
+            if key_st not in sld_len_map:
+                if m_len := re.search(r"L\s*=\s*(\d+(?:[\.,]\d+)?)\s*m\b", win_txt, re.I):
+                    sld_len_map[key_st] = _to_float(m_len.group(1))
+            if key_st not in sld_gauge_map:
+                if m_g := re.search(r"PV\s*wire[^\n]*?-(\d+(?:/0)?)\s*AWG", win_txt, re.I):
+                    sld_gauge_map[key_st] = f"{m_g.group(1)} AWG"
+
+    if data.strings:
+        for st in data.strings:
+            k_st = (st.inverter, st.string_id)
+            if k_st in sld_box_map:
+                st.dc_combiner_box = sld_box_map[k_st]
+            elif not st.dc_combiner_box:
+                st.dc_combiner_box = f"Gabinete CD{st.inverter}"
+            if k_st in sld_gauge_map and st.dc_wire_gauge in ("8 AWG", ""):
+                st.dc_wire_gauge = sld_gauge_map[k_st]
+                st.dc_z_ohm_per_km = _lookup_dc_z(st.dc_wire_gauge, "Cu")
+            if k_st in sld_len_map and st.len_array_to_box_m <= 0:
+                _apply_dc_length(st, st.dc_wire_gauge, sld_len_map[k_st], data)
 
     # Fallback string extraction if not populated by Excel
     if not data.strings:
@@ -1196,32 +1252,66 @@ def _populate_toc_page_numbers(docx_path: str, toc_entries: List[Tuple[int, str,
         except Exception:
             page_map = {}
 
-    # 2. On Windows without LibreOffice, use Microsoft Word COM via PowerShell to repaginate & update fields
+    # 2. On Windows without LibreOffice, export a temp PDF via Word COM and read exact heading pages
     if not page_map and sys.platform.startswith("win"):
         try:
-            abs_p = str(Path(docx_path).resolve()).replace("'", "''")
-            ps_cmd = (
-                "$w = $null; "
-                "try { "
-                "$w = New-Object -ComObject Word.Application; "
-                "$w.Visible = $false; "
-                "$w.DisplayAlerts = 0; "
-                f"$d = $w.Documents.Open('{abs_p}', $false, $false); "
-                "$d.Repaginate(); "
-                "foreach ($f in $d.Fields) { $f.Update() | Out-Null }; "
-                "$d.Save(); "
-                "$d.Close($false); "
-                "} finally { if ($w -ne $null) { $w.Quit() } }"
-            )
-            res = subprocess.run(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
-                capture_output=True,
-                timeout=45,
-            )
-            if res.returncode == 0:
-                return
+            with tempfile.TemporaryDirectory() as tmpd:
+                tmp_docx = Path(tmpd) / "toc_tmp.docx"
+                tmp_pdf = Path(tmpd) / "toc_tmp.pdf"
+                shutil.copy2(docx_path, tmp_docx)
+                ps_docx = str(tmp_docx.resolve()).replace("'", "''")
+                ps_pdf = str(tmp_pdf.resolve()).replace("'", "''")
+                ps_cmd = (
+                    "$w = $null; "
+                    "try { "
+                    "$w = New-Object -ComObject Word.Application; "
+                    "$w.Visible = $false; "
+                    "$w.DisplayAlerts = 0; "
+                    f"$d = $w.Documents.Open('{ps_docx}', $false, $true); "
+                    "$d.Repaginate(); "
+                    f"$d.SaveAs([ref]'{ps_pdf}', [ref]17); "
+                    "$d.Close($false); "
+                    "} finally { if ($w -ne $null) { $w.Quit() } }"
+                )
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                    capture_output=True,
+                    timeout=60,
+                )
+                if tmp_pdf.exists():
+                    pages_text_w: List[str] = []
+                    try:
+                        from pypdf import PdfReader as _PdfReader  # type: ignore
+                        reader = _PdfReader(str(tmp_pdf))
+                        pages_text_w = [(pg.extract_text() or "") for pg in reader.pages]
+                    except Exception:
+                        pages_text_w = []
+                    if pages_text_w:
+                        toc_pg_idx = 0
+                        for i_pg, txt_pg in enumerate(pages_text_w[:4]):
+                            norm_p = " ".join(txt_pg.split())
+                            if "1. Contenido" in norm_p and "7.4 Cálculo de tamaño" in norm_p:
+                                toc_pg_idx = i_pg
+                                break
+                        last_pg = toc_pg_idx + 1
+                        for _lvl, label, bm in toc_entries:
+                            if bm == "_Toc_1":
+                                page_map[bm] = str(toc_pg_idx + 1)
+                                last_pg = toc_pg_idx + 2
+                                continue
+                            norm_lbl = " ".join(label.split())
+                            found = False
+                            for p_idx in range(max(last_pg - 1, toc_pg_idx + 1), len(pages_text_w)):
+                                norm_pg = " ".join(pages_text_w[p_idx].split())
+                                if norm_lbl in norm_pg:
+                                    page_map[bm] = str(p_idx + 1)
+                                    last_pg = p_idx + 1
+                                    found = True
+                                    break
+                            if not found:
+                                page_map[bm] = str(last_pg)
         except Exception:
-            pass
+            page_map = {}
 
     # 3. Fallback: realistic page-number estimate if neither LibreOffice nor Word COM ran
     if not page_map:
@@ -1271,10 +1361,15 @@ def _add_inverter_dc_conductor_table(
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         _apply_font(p.add_run(label), 8.5, bold=False, color=DARK_SLATE)
 
-    tramo_rows = [
-        (f"Paneles solares a gabinete CD{inv_idx}", st_list),
-        (f"Gabinete CD{inv_idx} a inversor {inv_idx}", st_list),
-    ]
+    box_groups: Dict[str, List[StringInfo]] = {}
+    for st in st_list:
+        bname = (st.dc_combiner_box or f"Gabinete CD{inv_idx}").strip()
+        box_groups.setdefault(bname, []).append(st)
+    tramo_rows: List[Tuple[str, List[StringInfo]]] = []
+    for bname, grp in box_groups.items():
+        tramo_rows.append((f"Paneles solares a {bname.lower().replace('cd', 'CD')}", grp))
+    for bname, grp in box_groups.items():
+        tramo_rows.append((f"{bname} a inversor {inv_idx}", grp))
     r_cursor = 1
     for sec_lbl, grp in tramo_rows:
         start_r = r_cursor
@@ -1330,56 +1425,61 @@ def _add_inverter_dc_vdrop_table(
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         _apply_font(p.add_run(label), 8.5, bold=(c_idx == 8), color=DARK_SLATE)
 
-    r_cursor = 1
-    # Group 1: Paneles solares a gabinete CD#
-    g1_start = r_cursor
+    box_groups_63: Dict[str, List[StringInfo]] = {}
     for st in st_list:
-        z_v = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(st.dc_wire_gauge, "Cu")
-        l_v = st.len_array_to_box_m
-        e_raw = 2.0 * st.imax * z_v * (l_v / 1000.0)
-        e_v = round(e_raw, 2)
-        pct_v = round((e_raw / st.string_voc) * 100.0, 2) if st.string_voc > 0 else 0.0
-        vals = ["", st.string_id, f"{st.imax:.2f}", st.dc_wire_gauge, f"{z_v:.3f}", f"{l_v:.2f}", f"{e_v:.2f}", f"{st.string_voc:.2f}", f"{pct_v:.2f}%"]
-        for c_idx, val in enumerate(vals):
-            cell = table.rows[r_cursor].cells[c_idx]
-            cell.text = ""
-            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-            _set_cell_padding(cell, top=55, bottom=55, left=55, right=55)
-            p = cell.paragraphs[0]
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _apply_font(p.add_run(val), 8.5, bold=(c_idx == 8))
-        r_cursor += 1
-    m1 = table.cell(g1_start, 0).merge(table.cell(r_cursor - 1, 0))
-    m1.text = ""
-    m1.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-    p_m1 = m1.paragraphs[0]
-    p_m1.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _apply_font(p_m1.add_run(f"Paneles solares a gabinete CD{inv_idx}"), 8.5)
+        bname = (st.dc_combiner_box or f"Gabinete CD{inv_idx}").strip()
+        box_groups_63.setdefault(bname, []).append(st)
 
-    # Group 2: Gabinete CD# a inversor #
-    g2_start = r_cursor
-    for st in st_list:
-        z_v = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(st.dc_wire_gauge, "Cu")
-        l_v = st.len_box_to_inv_m if st.len_box_to_inv_m > 0 else 4.0
-        e_raw = 2.0 * st.imax * z_v * (l_v / 1000.0)
-        e_v = round(e_raw, 2)
-        pct_v = round((e_raw / st.string_voc) * 100.0, 2) if st.string_voc > 0 else 0.0
-        vals = ["", st.string_id, f"{st.imax:.2f}", st.dc_wire_gauge, f"{z_v:.3f}", f"{l_v:.2f}", f"{e_v:.2f}", f"{st.string_voc:.2f}", f"{pct_v:.2f}%"]
-        for c_idx, val in enumerate(vals):
-            cell = table.rows[r_cursor].cells[c_idx]
-            cell.text = ""
-            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-            _set_cell_padding(cell, top=55, bottom=55, left=55, right=55)
-            p = cell.paragraphs[0]
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _apply_font(p.add_run(val), 8.5, bold=(c_idx == 8))
-        r_cursor += 1
-    m2 = table.cell(g2_start, 0).merge(table.cell(r_cursor - 1, 0))
-    m2.text = ""
-    m2.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-    p_m2 = m2.paragraphs[0]
-    p_m2.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _apply_font(p_m2.add_run(f"Gabinete CD{inv_idx} a inversor {inv_idx}"), 8.5)
+    r_cursor = 1
+    for bname, grp in box_groups_63.items():
+        g1_start = r_cursor
+        for st in grp:
+            z_v = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(st.dc_wire_gauge, "Cu")
+            l_v = st.len_array_to_box_m
+            e_raw = 2.0 * st.imax * z_v * (l_v / 1000.0)
+            e_v = round(e_raw, 2)
+            pct_v = round((e_raw / st.string_voc) * 100.0, 2) if st.string_voc > 0 else 0.0
+            vals = ["", st.string_id, f"{st.imax:.2f}", st.dc_wire_gauge, f"{z_v:.3f}", f"{l_v:.2f}", f"{e_v:.2f}", f"{st.string_voc:.2f}", f"{pct_v:.2f}%"]
+            for c_idx, val in enumerate(vals):
+                cell = table.rows[r_cursor].cells[c_idx]
+                cell.text = ""
+                cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+                _set_cell_padding(cell, top=55, bottom=55, left=55, right=55)
+                p = cell.paragraphs[0]
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                _apply_font(p.add_run(val), 8.5, bold=(c_idx == 8))
+            r_cursor += 1
+        m1 = table.cell(g1_start, 0).merge(table.cell(r_cursor - 1, 0))
+        m1.text = ""
+        m1.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        p_m1 = m1.paragraphs[0]
+        p_m1.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p_m1.add_run(f"Paneles solares a {bname.lower().replace('cd', 'CD')}"), 8.5)
+
+    for bname, grp in box_groups_63.items():
+        g2_start = r_cursor
+        for st in grp:
+            z_v = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(st.dc_wire_gauge, "Cu")
+            l_v = st.len_box_to_inv_m if st.len_box_to_inv_m > 0 else 4.0
+            e_raw = 2.0 * st.imax * z_v * (l_v / 1000.0)
+            e_v = round(e_raw, 2)
+            pct_v = round((e_raw / st.string_voc) * 100.0, 2) if st.string_voc > 0 else 0.0
+            vals = ["", st.string_id, f"{st.imax:.2f}", st.dc_wire_gauge, f"{z_v:.3f}", f"{l_v:.2f}", f"{e_v:.2f}", f"{st.string_voc:.2f}", f"{pct_v:.2f}%"]
+            for c_idx, val in enumerate(vals):
+                cell = table.rows[r_cursor].cells[c_idx]
+                cell.text = ""
+                cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+                _set_cell_padding(cell, top=55, bottom=55, left=55, right=55)
+                p = cell.paragraphs[0]
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                _apply_font(p.add_run(val), 8.5, bold=(c_idx == 8))
+            r_cursor += 1
+        m2 = table.cell(g2_start, 0).merge(table.cell(r_cursor - 1, 0))
+        m2.text = ""
+        m2.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        p_m2 = m2.paragraphs[0]
+        p_m2.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _apply_font(p_m2.add_run(f"{bname} a inversor {inv_idx}"), 8.5)
 
     p_cap = doc.add_paragraph()
     p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -1408,16 +1508,28 @@ def _add_inverter_dc_egc_table(
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         _apply_font(p.add_run(label), 8.5, bold=False, color=DARK_SLATE)
 
-    i_sum = round(len(st_list) * i_prot_chain, 2)
-    egc_al = _select_egc_nom_250_122(int(math.ceil(i_sum)), "Al")
-    if egc_al in ("8 AWG", "6 AWG"):
-        egc_al = "4 AWG"  # Minimum Al-4 AWG per project specification
+    box_groups_66: Dict[str, List[StringInfo]] = {}
+    for st in st_list:
+        bname = (st.dc_combiner_box or f"Gabinete CD{inv_idx}").strip()
+        box_groups_66.setdefault(bname, []).append(st)
+
+    tramo_66: List[Tuple[str, List[StringInfo], str]] = []
+    for bname, grp in box_groups_66.items():
+        tramo_66.append((f"Paneles solares a {bname.lower().replace('cd', 'CD')}", grp, bname))
+    for bname, grp in box_groups_66.items():
+        tramo_66.append((f"{bname} a inversor {inv_idx}", grp, bname))
 
     r_cursor = 1
-    for sec_lbl in (f"Paneles solares a gabinete CD{inv_idx}", f"Gabinete CD{inv_idx} a inversor {inv_idx}"):
+    for sec_lbl, grp, bname in tramo_66:
         g_start = r_cursor
-        for st in st_list:
-            vals = ["", st.string_id, f"{i_prot_chain:.0f}", f"{i_sum:.0f}", f"TF{inv_idx}", f"Al-{egc_al}"]
+        i_sum = round(len(grp) * i_prot_chain, 2)
+        egc_al = _select_egc_nom_250_122(int(math.ceil(i_sum)), "Al")
+        if egc_al in ("8 AWG", "6 AWG"):
+            egc_al = "4 AWG"  # Minimum Al-4 AWG per project specification
+        m_bnum = re.search(r"(\d+)", bname)
+        nomen = f"TF{m_bnum.group(1) if m_bnum else inv_idx}"
+        for st in grp:
+            vals = ["", st.string_id, f"{i_prot_chain:.0f}", f"{i_sum:.0f}", nomen, f"Al-{egc_al}"]
             for c_idx, val in enumerate(vals):
                 cell = table.rows[r_cursor].cells[c_idx]
                 cell.text = ""
@@ -1788,7 +1900,16 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     )
     for scope in [
         f"Instalación de {data.module_qty} paneles solares de {data.module_power_wp:.0f} Wp marca {data.module_brand} modelo {data.module_model}.",
-        f"Instalación de {data.inverter_qty} inversores marca {data.inverter_brand} modelo {data.inverter_model} de {data.inverter_power_kw:.0f} kW cada uno.",
+        *(
+            [
+                f"Instalación de {im['qty']} inversor(es) marca {im['brand']} modelo {im['model']} de {im['power_kw']:.0f} kW."
+                for im in data.inverter_models_list
+            ]
+            if len(data.inverter_models_list) > 1
+            else [
+                f"Instalación de {data.inverter_qty} inversores marca {data.inverter_brand} modelo {data.inverter_model} de {data.inverter_power_kw:.0f} kW cada uno."
+            ]
+        ),
         f"Instalación de estructura de montaje para {data.module_qty} paneles solares.",
         "Instalación de cableado en CD y CA, canalizaciones (charola tipo escalera y tubería conduit RMC), protecciones, supresores de sobretensión (SPD) y puesta a tierra.",
     ]:
