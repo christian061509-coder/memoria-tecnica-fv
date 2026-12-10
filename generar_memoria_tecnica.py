@@ -933,7 +933,8 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                 sp_boxes.append((p, x, y, f"Gabinete CD{int(m_box.group(1))}"))
             if m_st := re.search(r"\bI(\d+)\s*-\s*MPPT(\d+)\s*-\s*C(\d+)\s*-\s*M\d+\s*:\s*(\d+)", t, re.I):
                 k_sp = (int(m_st.group(1)), f"C{m_st.group(3)}")
-                sp_strs_by_key[k_sp] = (p, x, y, int(m_st.group(1)), int(m_st.group(2)), f"C{m_st.group(3)}", int(m_st.group(4)))
+                if k_sp not in sp_strs_by_key or sp_strs_by_key[k_sp][6] == 0:
+                    sp_strs_by_key[k_sp] = (p, x, y, int(m_st.group(1)), int(m_st.group(2)), f"C{m_st.group(3)}", int(m_st.group(4)))
             elif m_st2 := re.search(r"\bI(\d+)\s*-\s*(?:MPPT(\d+)\s*-\s*)?C(\d+)\b", t, re.I):
                 k_sp = (int(m_st2.group(1)), f"C{m_st2.group(3)}")
                 if k_sp not in sp_strs_by_key:
@@ -978,7 +979,7 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
         # Always recover standalone CD# labels if a Gabinete CD# was split across text objects
         existing_box_names = {(b[0], b[3]) for b in sp_boxes}
         for p, x, y, t in spatial_items:
-            if m_cd := re.fullmatch(r"CD\s*-?\s*(\d+)", t.strip(), re.I):
+            if m_cd := re.search(r"(?<![A-Z0-9])CD\s*-?\s*0*(\d+)(?![A-Z0-9])", t.strip(), re.I):
                 b_lbl = f"Gabinete CD{int(m_cd.group(1))}"
                 if (p, b_lbl) not in existing_box_names:
                     sp_boxes.append((p, x, y, b_lbl))
@@ -1008,8 +1009,19 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                 if lo <= val <= hi:
                     return 0.0
                 return min(abs(val - lo), abs(val - hi))
+            # Map each TF# to the inverter(s) whose string wire directly carries that TF#
+            tf_to_invs: Dict[int, set] = {}
+            for _, xs_t, ys_t, inv_t, _, _, _ in p_strs:
+                c_tf = [tf for tf in sp_tfs if tf[0] == p_b and (ys_t - 1200.0) < tf[2] < ys_t and abs(tf[1] - xs_t) <= 30.0]
+                if c_tf:
+                    b_tf = min(c_tf, key=lambda tf: abs(tf[1] - xs_t) + 0.1 * (ys_t - tf[2]))
+                    tf_to_invs.setdefault(b_tf[3], set()).add(inv_t)
             for b in p_boxes:
-                _, xb, yb, _ = b
+                _, xb, yb, bname = b
+                m_bn = re.search(r"CD(\d+)", bname, re.I)
+                if m_bn and len(tf_to_invs.get(int(m_bn.group(1)), set())) == 1:
+                    box_owner_map[b] = next(iter(tf_to_invs[int(m_bn.group(1))]))
+                    continue
                 if dx_sp >= dy_sp:
                     best_inv = min(
                         inv_ids_p,
@@ -1046,7 +1058,7 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
             if cand_b:
                 # Priority 1: Match TF# on the string's wire to Gabinete CD# inside this inverter's owned boxes
                 matched_box = None
-                cand_tf = [tf for tf in sp_tfs if tf[0] == p and (ys - 1200.0) < tf[2] < ys and abs(tf[1] - xs) < 80.0]
+                cand_tf = [tf for tf in sp_tfs if tf[0] == p and (ys - 1200.0) < tf[2] < ys and abs(tf[1] - xs) <= 30.0]
                 if cand_tf:
                     best_tf = min(cand_tf, key=lambda tf: abs(tf[1] - xs) + 0.1 * (ys - tf[2]))
                     target_bname = f"Gabinete CD{best_tf[3]}"
@@ -1054,10 +1066,6 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                         if b[3] == target_bname:
                             matched_box = b
                             break
-                    if matched_box is None:
-                        near_same_tf = [b for b in sp_boxes if b[0] == p and b[3] == target_bname and dist_fn(b) < 250.0]
-                        if near_same_tf:
-                            matched_box = min(near_same_tf, key=dist_fn)
                 nb = matched_box if matched_box is not None else min(cand_b, key=dist_fn)
                 sld_box_map[key_st] = nb[3]
                 yb_ref = nb[2]
@@ -1122,6 +1130,27 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                     data.sld_ac_egc_map[nearest_iv[3]] = (emat, eg)
             if data.sld_ac_egc_default is None:
                 data.sld_ac_egc_default = (emat, eg)
+
+        # If any inverter owns M >= 2 boxes on a page and at least one owned box got 0 strings (offset box label),
+        # distribute that inverter's strings evenly across its owned boxes in spatial/ID order.
+        for p_b in sorted({b[0] for b in sp_boxes}):
+            p_invs = sorted({s[3] for s in sp_strs if s[0] == p_b})
+            for inv_n in p_invs:
+                owned_b = sorted(
+                    [b for b in sp_boxes if b[0] == p_b and box_owner_map.get(b) == inv_n],
+                    key=lambda b: _cd_box_sort_key(b[3]),
+                )
+                inv_s = [s for s in sp_strs if s[0] == p_b and s[3] == inv_n]
+                if len(owned_b) >= 2 and len(inv_s) >= len(owned_b):
+                    assigned_names = {sld_box_map.get((inv_n, s[5]), "") for s in inv_s}
+                    if any(b[3] not in assigned_names for b in owned_b):
+                        # Sort strings by string_id (C1, C2, ...)
+                        inv_s_sorted = sorted(inv_s, key=lambda s: int(re.sub(r"\D", "", s[5]) or 0))
+                        n_s = len(inv_s_sorted)
+                        n_b = len(owned_b)
+                        for idx_s, s_item in enumerate(inv_s_sorted):
+                            b_idx = min(n_b - 1, (idx_s * n_b) // n_s)
+                            sld_box_map[(inv_n, s_item[5])] = owned_b[b_idx][3]
 
     # Sequential fallback if spatial_items produced nothing
     if not sld_box_map and not sld_len_arr_map:
@@ -3358,7 +3387,7 @@ def launch_gui() -> None:
     from tkinter import filedialog, messagebox
 
     root = tk.Tk()
-    root.title("PV Technical Report Generator v26 (NOM-001-SEDE-2012)")
+    root.title("PV Technical Report Generator v27 (NOM-001-SEDE-2012)")
     root.geometry("560x360")
     root.resizable(False, False)
 
