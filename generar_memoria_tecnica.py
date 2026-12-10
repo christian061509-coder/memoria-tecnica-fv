@@ -753,6 +753,13 @@ def _extract_sld_spatial_items(pdf_path: str) -> List[Tuple[int, float, float, s
                 comb = f"{t1} {t2}"
                 if re.search(r"GABINETE\s+(?:CD|CA)\d+|I\d+-MPPT\d+-C\d+|(?:\bTF\b|Desnudo|Tierra|GND)[^\n]{0,25}(?:Cu|Al)|(?:Cu|Al)[^\n]{0,15}\d+(?:/0)?\s*(?:AWG|MCM)", comb, re.I):
                     extra.append((p1, x1, y1, comb))
+        # Also merge vertically stacked GABINETE + CD#/CA# (e.g. "GABINETE" above "CD3")
+        pg_gabs = [it for it in raw_items if it[0] == p_idx and re.fullmatch(r"GABINETE|GAB\.?", it[3].strip(), re.I)]
+        pg_cds = [it for it in raw_items if it[0] == p_idx and re.fullmatch(r"(?:CD|CA)\s*-?\s*\d+", it[3].strip(), re.I)]
+        for _, xg, yg, tg in pg_gabs:
+            for _, xc, yc, tc in pg_cds:
+                if abs(xg - xc) <= 60.0 and 0.0 <= (yg - yc) <= 45.0:
+                    extra.append((p_idx, xg, yg, f"{tg.strip()} {tc.strip()}"))
     return raw_items + extra
 
 
@@ -968,11 +975,14 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                 if data.sld_ac_egc_default is None:
                     data.sld_ac_egc_default = (leg_mat, f"{m_leg.group(2)} AWG")
         sp_strs = list(sp_strs_by_key.values())
-        # Fallback if GABINETE and CD# are split into separate text objects
-        if not sp_boxes:
-            for p, x, y, t in spatial_items:
-                if m_cd := re.fullmatch(r"CD\s*-?\s*(\d+)", t.strip(), re.I):
-                    sp_boxes.append((p, x, y, f"Gabinete CD{int(m_cd.group(1))}"))
+        # Always recover standalone CD# labels if a Gabinete CD# was split across text objects
+        existing_box_names = {(b[0], b[3]) for b in sp_boxes}
+        for p, x, y, t in spatial_items:
+            if m_cd := re.fullmatch(r"CD\s*-?\s*(\d+)", t.strip(), re.I):
+                b_lbl = f"Gabinete CD{int(m_cd.group(1))}"
+                if (p, b_lbl) not in existing_box_names:
+                    sp_boxes.append((p, x, y, b_lbl))
+                    existing_box_names.add((p, b_lbl))
 
         # Pre-assign each Gabinete CD# box to its owning inverter using inverter centroids (not edge strings!)
         box_owner_map: Dict[Tuple[int, float, float, str], int] = {}
@@ -985,18 +995,37 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
             dx_sp = (max(s[1] for s in p_strs) - min(s[1] for s in p_strs)) if len(p_strs) > 1 else 1.0
             dy_sp = (max(s[2] for s in p_strs) - min(s[2] for s in p_strs)) if len(p_strs) > 1 else 1.0
             inv_ids_p = sorted({s[3] for s in p_strs})
-            inv_centroids: Dict[int, Tuple[float, float]] = {}
+            inv_spans: Dict[int, Tuple[float, float, float, float, float, float]] = {}
             for iid in inv_ids_p:
                 i_strs = [s for s in p_strs if s[3] == iid]
-                cx = sum(s[1] for s in i_strs) / len(i_strs)
-                cy = sum(s[2] for s in i_strs) / len(i_strs)
-                inv_centroids[iid] = (cx, cy)
+                xs_i = [s[1] for s in i_strs]
+                ys_i = [s[2] for s in i_strs]
+                inv_spans[iid] = (
+                    min(xs_i), max(xs_i), sum(xs_i) / len(xs_i),
+                    min(ys_i), max(ys_i), sum(ys_i) / len(ys_i),
+                )
+            def _interval_dist(val: float, lo: float, hi: float) -> float:
+                if lo <= val <= hi:
+                    return 0.0
+                return min(abs(val - lo), abs(val - hi))
             for b in p_boxes:
                 _, xb, yb, _ = b
                 if dx_sp >= dy_sp:
-                    best_inv = min(inv_ids_p, key=lambda iid: abs(xb - inv_centroids[iid][0]) + 0.15 * abs(yb - inv_centroids[iid][1]))
+                    best_inv = min(
+                        inv_ids_p,
+                        key=lambda iid: (
+                            _interval_dist(xb, inv_spans[iid][0], inv_spans[iid][1]),
+                            abs(xb - inv_spans[iid][2]) + 0.15 * abs(yb - inv_spans[iid][5]),
+                        ),
+                    )
                 else:
-                    best_inv = min(inv_ids_p, key=lambda iid: abs(yb - inv_centroids[iid][1]) + 0.15 * abs(xb - inv_centroids[iid][0]))
+                    best_inv = min(
+                        inv_ids_p,
+                        key=lambda iid: (
+                            _interval_dist(yb, inv_spans[iid][3], inv_spans[iid][4]),
+                            abs(yb - inv_spans[iid][5]) + 0.15 * abs(xb - inv_spans[iid][2]),
+                        ),
+                    )
                 box_owner_map[b] = best_inv
 
         for p, xs, ys, inv_n, mppt_n, cid, mod_n in sp_strs:
@@ -3329,7 +3358,7 @@ def launch_gui() -> None:
     from tkinter import filedialog, messagebox
 
     root = tk.Tk()
-    root.title("PV Technical Report Generator v25 (NOM-001-SEDE-2012)")
+    root.title("PV Technical Report Generator v26 (NOM-001-SEDE-2012)")
     root.geometry("560x360")
     root.resizable(False, False)
 
