@@ -508,7 +508,7 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
         r"(?:Si|No)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(0[\.,]\d+|1(?:[\.,]0+)?)\s+\d+\s+"
         r"(1(?:[\.,]0+)?|0[\.,]\d+)\s+(\d+)\s+"
         r"(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(?:75|90)\s+(\S+)\s+(\S+)\s+\d+\s+(\d+(?:[\.,]\d+)?)\s+"
-        r"(?:Conduit|Charola|Tuber[ií]a)[^\n]*?\s+(0[\.,]\d+)\s+(0[\.,]\d+)\s+(0[\.,]\d+)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)%?"
+        r"(?:Conduit|Charola|Tuber[ií]a)[^\n]*?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)%?"
         r"(?:[^\n]*?Interruptor[^\n]*?\s+(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(\S+))?",
         re.I,
     )
@@ -529,9 +529,9 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
             volt_row_v = _to_float(m_pre.group(2))
             in_row_v = _to_float(m_pre.group(3))
         elif prefix_ac:
-            # Strip trailing numeric/system columns if fp/voltage layout differs
-            sec_lbl = re.split(r"\s+(?:0[\.,]\d+|1(?:[\.,]0+)?)\s+\d{3}\b|\s+\dF\s*-\s*\dH\b", prefix_ac, maxsplit=1, flags=re.I)[0].strip()
-            if m_in_p := re.search(r"\dF\s*-\s*\dH\s+(\d+(?:[\.,]\d+)?)", prefix_ac, re.I):
+            # Universal fallback: section name is text before the first standalone numeric column; In is the last number before Si/No
+            sec_lbl = re.split(r"\s+(?:0[\.,]\d+|1(?:[\.,]0+)?|\d{2,4}(?:[\.,]\d+)?)(?:\s+|$)|\s+\dF\b", prefix_ac, maxsplit=1, flags=re.I)[0].strip()
+            if m_in_p := re.search(r"(\d+(?:[\.,]\d+)?)\s*$", prefix_ac):
                 in_row_v = _to_float(m_in_p.group(1))
             if m_vp := re.search(r"\b(120|127|208|220|240|277|440|480)\b", prefix_ac):
                 volt_row_v = float(m_vp.group(1))
@@ -626,7 +626,13 @@ def _extract_sld_spatial_items(pdf_path: str) -> List[Tuple[int, float, float, s
             def _visitor(text, cm, tm, fontDict, fontSize):
                 t = (text or "").strip()
                 if t:
-                    raw_items.append((p_idx, float(tm[4]), float(tm[5]), t))
+                    if cm and len(cm) >= 6 and tm and len(tm) >= 6:
+                        rx = float(tm[4]) * float(cm[0]) + float(tm[5]) * float(cm[2]) + float(cm[4])
+                        ry = float(tm[4]) * float(cm[1]) + float(tm[5]) * float(cm[3]) + float(cm[5])
+                    else:
+                        rx = float(tm[4]) if tm else 0.0
+                        ry = float(tm[5]) if tm else 0.0
+                    raw_items.append((p_idx, rx, ry, t))
             page.extract_text(visitor_text=_visitor)
     except Exception:
         pass
@@ -828,11 +834,20 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
 
         for p, xs, ys, inv_n, mppt_n, cid, mod_n in sp_strs:
             key_st = (inv_n, cid)
-            # 1. Nearest Gabinete CD# (preferring same page and below string y)
-            cand_b = [b for b in sp_boxes if b[0] == p and b[2] < ys] or [b for b in sp_boxes if b[0] == p]
+            # 1. Nearest Gabinete CD# (auto-adapts to vertical or horizontal SLD layout)
+            same_p_strs = [s for s in sp_strs if s[0] == p]
+            dx_span = (max(s[1] for s in same_p_strs) - min(s[1] for s in same_p_strs)) if len(same_p_strs) > 1 else 1.0
+            dy_span = (max(s[2] for s in same_p_strs) - min(s[2] for s in same_p_strs)) if len(same_p_strs) > 1 else 1.0
+            is_horiz_row = dx_span >= dy_span
+            if is_horiz_row:
+                cand_b = [b for b in sp_boxes if b[0] == p and b[2] < ys] or [b for b in sp_boxes if b[0] == p]
+                dist_fn = lambda b: abs(b[1] - xs) + 0.15 * abs(b[2] - ys)
+            else:
+                cand_b = [b for b in sp_boxes if b[0] == p]
+                dist_fn = lambda b: abs(b[2] - ys) + 0.15 * abs(b[1] - xs)
             yb_ref = ys - 3200.0
             if cand_b:
-                nb = min(cand_b, key=lambda b: abs(b[1] - xs) + 0.15 * abs(b[2] - ys))
+                nb = min(cand_b, key=dist_fn)
                 sld_box_map[key_st] = nb[3]
                 yb_ref = nb[2]
 
