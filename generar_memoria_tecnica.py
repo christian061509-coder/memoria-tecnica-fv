@@ -593,6 +593,27 @@ def _apply_dc_length(st: StringInfo, gauge: str, length_m: float, data: PVProjec
         st.vdrop_box_to_inv_pct = round((st.vdrop_box_to_inv_v / st.string_voc) * 100.0, 2)
 
 
+def _extract_sld_spatial_items(pdf_path: str) -> List[Tuple[int, float, float, str]]:
+    """Extracts (page_idx, x, y, text) items from an SLD PDF using pypdf visitor_text."""
+    items: List[Tuple[int, float, float, str]] = []
+    try:
+        reader = PdfReader(pdf_path)
+        for p_idx, page in enumerate(reader.pages):
+            def _visitor(text, cm, tm, fontDict, fontSize):
+                t = (text or "").strip()
+                if t:
+                    items.append((p_idx, float(tm[4]), float(tm[5]), t))
+            page.extract_text(visitor_text=_visitor)
+    except Exception:
+        pass
+    return items
+
+
+def _cd_box_sort_key(box_name: str) -> Tuple[int, str]:
+    m = re.search(r"(\d+)", box_name or "")
+    return (int(m.group(1)) if m else 9999, box_name or "")
+
+
 def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
     """Extracts project metadata, equipment specs, breakers, and panelboards from any SLD PDF."""
     text = _extract_pdf_text(pdf_path)
@@ -604,7 +625,33 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
             data.project_name = candidate
     if m := re.search(r"(\d{2,4}-[A-Z0-9\-]+)", text):
         data.project_code = m.group(1).strip()
-    if m := re.search(
+    spatial_items = _extract_sld_spatial_items(pdf_path)
+
+    # Coordinates from SLD (spatial proximity to "Coordenadas" label first, then regex fallback)
+    coord_labels = [(p, x, y, t) for p, x, y, t in spatial_items if re.search(r"Coordenadas", t, re.I)]
+    coord_cands: List[Tuple[int, float, float, str, str]] = []
+    for p, x, y, t in spatial_items:
+        for mc in re.finditer(r"(-?\d{1,2}[\.,]\d{4,})\s*°?\s*[NS]?[\s,;]+(-?\d{2,3}[\.,]\d{4,})\s*°?\s*[EW]?", t):
+            try:
+                lat_v = float(mc.group(1).replace(",", "."))
+                lon_v = float(mc.group(2).replace(",", "."))
+                if -90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0:
+                    coord_cands.append((p, x, y, mc.group(1).replace(",", "."), mc.group(2).replace(",", ".")))
+            except ValueError:
+                pass
+    if coord_cands:
+        if coord_labels:
+            best_c = min(
+                coord_cands,
+                key=lambda c: min(
+                    (0 if c[0] == lb[0] else 1000000) + math.hypot(c[1] - lb[1], c[2] - lb[2])
+                    for lb in coord_labels
+                ),
+            )
+        else:
+            best_c = coord_cands[0]
+        data.coordinates = f"{best_c[3]}, {best_c[4]}"
+    elif m := re.search(
         r"Coordenadas(?:\s*geogr[aá]ficas)?\s*[:\-]?\s*(?:[^\d\-\n]{0,30}\n)?\s*(-?\d{1,2}[\.,]\d{3,})\s*°?\s*[NS]?[\s,;]+(-?\d{2,3}[\.,]\d{3,})\s*°?\s*[EW]?",
         text,
         re.I,
@@ -706,39 +753,95 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
         panelboards.append("Tablero General Transporte")
     data.existing_panelboards = list(dict.fromkeys(panelboards))
 
-    # Map Gabinete CD#, SLD lengths, and gauges from SLD text to strings
-    sld_lines = text.splitlines()
-    cur_cd_box = ""
+    # Map Gabinete CD#, SLD DC lengths (array->box AND box->inv), and gauges using (x, y) spatial proximity
     sld_box_map: Dict[Tuple[int, str], str] = {}
-    sld_len_map: Dict[Tuple[int, str], float] = {}
+    sld_len_arr_map: Dict[Tuple[int, str], float] = {}
+    sld_len_box_map: Dict[Tuple[int, str], float] = {}
     sld_gauge_map: Dict[Tuple[int, str], str] = {}
-    for idx_l, ln in enumerate(sld_lines):
-        if m_box := re.search(r"GABINETE\s+(CD\d+)", ln, re.I):
-            cur_cd_box = f"Gabinete {m_box.group(1).upper()}"
-        if m_st := re.search(r"I(\d+)-MPPT(\d+)-C(\d+)-M1:(\d+)", ln, re.I):
-            key_st = (int(m_st.group(1)), f"C{m_st.group(3)}")
-            if cur_cd_box and key_st not in sld_box_map:
-                sld_box_map[key_st] = cur_cd_box
-            win_txt = "\n".join(sld_lines[max(0, idx_l - 6):min(len(sld_lines), idx_l + 11)])
-            if key_st not in sld_len_map:
-                if m_len := re.search(r"L\s*=\s*(\d+(?:[\.,]\d+)?)\s*m\b", win_txt, re.I):
-                    sld_len_map[key_st] = _to_float(m_len.group(1))
-            if key_st not in sld_gauge_map:
-                if m_g := re.search(r"PV\s*wire[^\n]*?-(\d+(?:/0)?)\s*AWG", win_txt, re.I):
-                    sld_gauge_map[key_st] = f"{m_g.group(1)} AWG"
+    sld_ac_len_map: Dict[int, Tuple[float, float]] = {}
 
-    if data.strings:
-        for st in data.strings:
-            k_st = (st.inverter, st.string_id)
-            if k_st in sld_box_map:
-                st.dc_combiner_box = sld_box_map[k_st]
-            elif not st.dc_combiner_box:
-                st.dc_combiner_box = f"Gabinete CD{st.inverter}"
-            if k_st in sld_gauge_map and st.dc_wire_gauge in ("8 AWG", ""):
-                st.dc_wire_gauge = sld_gauge_map[k_st]
-                st.dc_z_ohm_per_km = _lookup_dc_z(st.dc_wire_gauge, "Cu")
-            if k_st in sld_len_map and st.len_array_to_box_m <= 0:
-                _apply_dc_length(st, st.dc_wire_gauge, sld_len_map[k_st], data)
+    if spatial_items:
+        sp_boxes: List[Tuple[int, float, float, str]] = []
+        sp_strs: List[Tuple[int, float, float, int, int, str, int]] = []
+        sp_lens: List[Tuple[int, float, float, float]] = []
+        sp_gauges: List[Tuple[int, float, float, str]] = []
+        sp_invs: List[Tuple[int, float, float, int]] = []
+
+        for p, x, y, t in spatial_items:
+            if m_box := re.search(r"GABINETE\s+(CD\d+)", t, re.I):
+                sp_boxes.append((p, x, y, f"Gabinete {m_box.group(1).upper()}"))
+            if m_st := re.search(r"I(\d+)-MPPT(\d+)-C(\d+)-M1:(\d+)", t, re.I):
+                sp_strs.append((p, x, y, int(m_st.group(1)), int(m_st.group(2)), f"C{m_st.group(3)}", int(m_st.group(4))))
+            if m_len := re.search(r"L\s*=\s*(\d+(?:[\.,]\d+)?)\s*m\b", t, re.I):
+                sp_lens.append((p, x, y, _to_float(m_len.group(1))))
+            if m_g := re.search(r"PV\s*wire[^\n]*?-(\d+(?:/0)?)\s*AWG", t, re.I):
+                sp_gauges.append((p, x, y, f"{m_g.group(1)} AWG"))
+            if m_iv := re.fullmatch(r"INVERSOR\s+(\d+)", t.strip(), re.I):
+                sp_invs.append((p, x, y, int(m_iv.group(1))))
+
+        for p, xs, ys, inv_n, mppt_n, cid, mod_n in sp_strs:
+            key_st = (inv_n, cid)
+            # 1. Nearest Gabinete CD# (preferring same page and below string y)
+            cand_b = [b for b in sp_boxes if b[0] == p and b[2] < ys] or [b for b in sp_boxes if b[0] == p]
+            yb_ref = ys - 3200.0
+            if cand_b:
+                nb = min(cand_b, key=lambda b: abs(b[1] - xs) + 0.15 * abs(b[2] - ys))
+                sld_box_map[key_st] = nb[3]
+                yb_ref = nb[2]
+
+            # 2. Upper length (Paneles -> Gabinete CD#): strictly between yb_ref and ys
+            cand_arr_l = [ln for ln in sp_lens if ln[0] == p and yb_ref < ln[2] < ys and abs(ln[1] - xs) < 1500.0]
+            if cand_arr_l:
+                best_arr_l = min(cand_arr_l, key=lambda ln: abs(ln[1] - xs))
+                sld_len_arr_map[key_st] = best_arr_l[3]
+
+            # 3. Lower length (Gabinete CD# -> Inversor): strictly below yb_ref (above inverter)
+            cand_inv = [iv for iv in sp_invs if iv[0] == p and iv[3] == inv_n]
+            y_inv_ref = max((iv[2] for iv in cand_inv), default=yb_ref - 4500.0)
+            cand_box_l = [ln for ln in sp_lens if ln[0] == p and y_inv_ref < ln[2] < yb_ref and abs(ln[1] - xs) < 1500.0]
+            if cand_box_l:
+                best_box_l = min(cand_box_l, key=lambda ln: abs(ln[1] - xs))
+                sld_len_box_map[key_st] = best_box_l[3]
+
+            # 4. Nearest PV wire gauge
+            cand_g = [g for g in sp_gauges if g[0] == p and (yb_ref - 800.0) < g[2] < (ys + 500.0) and abs(g[1] - xs) < 1500.0]
+            if cand_g:
+                best_g = min(cand_g, key=lambda g: abs(g[1] - xs))
+                sld_gauge_map[key_st] = best_g[3]
+
+        # 5. AC lengths per INVERSOR # (assign each below-inverter length to its nearest INVERSOR #)
+        inv_ac_buckets: Dict[int, List[Tuple[float, float]]] = {}
+        for p, xl, yl, lval in sp_lens:
+            invs_on_p = [iv for iv in sp_invs if iv[0] == p and (iv[2] - 7000.0) < yl < iv[2]]
+            if not invs_on_p:
+                continue
+            nearest_iv = min(invs_on_p, key=lambda iv: abs(xl - iv[1]))
+            if abs(xl - nearest_iv[1]) < 2500.0:
+                inv_ac_buckets.setdefault(nearest_iv[3], []).append((yl, lval))
+        for inv_n, pairs in inv_ac_buckets.items():
+            pairs_sorted = sorted(pairs, key=lambda pr: -pr[0])
+            l1 = pairs_sorted[0][1]
+            l2 = pairs_sorted[1][1] if len(pairs_sorted) > 1 else 0.0
+            sld_ac_len_map[inv_n] = (l1, l2)
+
+    # Sequential fallback if spatial_items produced nothing
+    if not sld_box_map and not sld_len_arr_map:
+        sld_lines = text.splitlines()
+        cur_cd_box = ""
+        for idx_l, ln in enumerate(sld_lines):
+            if m_box := re.search(r"GABINETE\s+(CD\d+)", ln, re.I):
+                cur_cd_box = f"Gabinete {m_box.group(1).upper()}"
+            if m_st := re.search(r"I(\d+)-MPPT(\d+)-C(\d+)-M1:(\d+)", ln, re.I):
+                key_st = (int(m_st.group(1)), f"C{m_st.group(3)}")
+                if cur_cd_box and key_st not in sld_box_map:
+                    sld_box_map[key_st] = cur_cd_box
+                win_txt = "\n".join(sld_lines[max(0, idx_l - 6):min(len(sld_lines), idx_l + 11)])
+                if key_st not in sld_len_arr_map:
+                    if m_len := re.search(r"L\s*=\s*(\d+(?:[\.,]\d+)?)\s*m\b", win_txt, re.I):
+                        sld_len_arr_map[key_st] = _to_float(m_len.group(1))
+                if key_st not in sld_gauge_map:
+                    if m_g := re.search(r"PV\s*wire[^\n]*?-(\d+(?:/0)?)\s*AWG", win_txt, re.I):
+                        sld_gauge_map[key_st] = f"{m_g.group(1)} AWG"
 
     # Fallback string extraction if not populated by Excel
     if not data.strings:
@@ -750,7 +853,25 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
             if key not in strings_map:
                 strings_map[key] = _make_string(inv, str_id, mppt, mods, data)
         data.strings = sorted(strings_map.values(), key=lambda x: (x.inverter, x.mppt, x.string_id))
-    else:
+
+    if data.strings:
+        for st in data.strings:
+            k_st = (st.inverter, st.string_id)
+            if k_st in sld_box_map:
+                st.dc_combiner_box = sld_box_map[k_st]
+            elif not st.dc_combiner_box:
+                st.dc_combiner_box = f"Gabinete CD{st.inverter}"
+            if k_st in sld_gauge_map:
+                st.dc_wire_gauge = sld_gauge_map[k_st]
+                st.dc_z_ohm_per_km = _lookup_dc_z(st.dc_wire_gauge, "Cu")
+            if k_st in sld_len_arr_map:
+                _apply_dc_length(st, st.dc_wire_gauge, sld_len_arr_map[k_st], data)
+            if k_st in sld_len_box_map:
+                st.len_box_to_inv_m = round(sld_len_box_map[k_st], 2)
+                z_b = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(st.dc_wire_gauge, "Cu")
+                st.vdrop_box_to_inv_v = round(2.0 * st.imax * z_b * (st.len_box_to_inv_m / 1000.0), 2)
+
+    if data.strings:
         for st in data.strings:
             if st.module_power_wp == 0.0 and data.module_power_wp > 0:
                 st.module_power_wp = data.module_power_wp
@@ -796,12 +917,13 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
             if i == data.inverter_qty and "Tablero General Transporte" in data.existing_panelboards:
                 target = "Tablero General Transporte"
 
-            len_inv_box = 1.0
+            sld_l1, sld_l2 = sld_ac_len_map.get(i, (0.0, 0.0))
+            len_inv_box = sld_l1 if sld_l1 > 0 else 1.0
             z_cu = lookup_impedance("1/0 AWG", "Cu")
             vdrop_1 = round(math.sqrt(3) * z_cu * (len_inv_box / 1000.0) * data.inverter_max_ac_current, 2)
             vdrop_1_pct = round((vdrop_1 / data.inverter_ac_voltage) * 100, 2) if data.inverter_ac_voltage > 0 else 0.0
 
-            len_box_panel = 11.0 + i * 2.0
+            len_box_panel = sld_l2 if sld_l2 > 0 else (11.0 + i * 2.0)
             z_al = lookup_impedance("2/0 AWG", "Al")
             vdrop_2 = round(math.sqrt(3) * z_al * (len_box_panel / 1000.0) * data.inverter_max_ac_current, 2)
             vdrop_2_pct = round((vdrop_2 / data.inverter_ac_voltage) * 100, 2) if data.inverter_ac_voltage > 0 else 0.0
@@ -1366,9 +1488,9 @@ def _add_inverter_dc_conductor_table(
         bname = (st.dc_combiner_box or f"Gabinete CD{inv_idx}").strip()
         box_groups.setdefault(bname, []).append(st)
     tramo_rows: List[Tuple[str, List[StringInfo]]] = []
-    for bname, grp in box_groups.items():
+    for bname, grp in sorted(box_groups.items(), key=lambda kv: _cd_box_sort_key(kv[0])):
         tramo_rows.append((f"Paneles solares a {bname.lower().replace('cd', 'CD')}", grp))
-    for bname, grp in box_groups.items():
+    for bname, grp in sorted(box_groups.items(), key=lambda kv: _cd_box_sort_key(kv[0])):
         tramo_rows.append((f"{bname} a inversor {inv_idx}", grp))
     r_cursor = 1
     for sec_lbl, grp in tramo_rows:
@@ -1431,7 +1553,7 @@ def _add_inverter_dc_vdrop_table(
         box_groups_63.setdefault(bname, []).append(st)
 
     r_cursor = 1
-    for bname, grp in box_groups_63.items():
+    for bname, grp in sorted(box_groups_63.items(), key=lambda kv: _cd_box_sort_key(kv[0])):
         g1_start = r_cursor
         for st in grp:
             z_v = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(st.dc_wire_gauge, "Cu")
@@ -1456,7 +1578,7 @@ def _add_inverter_dc_vdrop_table(
         p_m1.alignment = WD_ALIGN_PARAGRAPH.CENTER
         _apply_font(p_m1.add_run(f"Paneles solares a {bname.lower().replace('cd', 'CD')}"), 8.5)
 
-    for bname, grp in box_groups_63.items():
+    for bname, grp in sorted(box_groups_63.items(), key=lambda kv: _cd_box_sort_key(kv[0])):
         g2_start = r_cursor
         for st in grp:
             z_v = st.dc_z_ohm_per_km if st.dc_z_ohm_per_km > 0 else _lookup_dc_z(st.dc_wire_gauge, "Cu")
@@ -1514,9 +1636,9 @@ def _add_inverter_dc_egc_table(
         box_groups_66.setdefault(bname, []).append(st)
 
     tramo_66: List[Tuple[str, List[StringInfo], str]] = []
-    for bname, grp in box_groups_66.items():
+    for bname, grp in sorted(box_groups_66.items(), key=lambda kv: _cd_box_sort_key(kv[0])):
         tramo_66.append((f"Paneles solares a {bname.lower().replace('cd', 'CD')}", grp, bname))
-    for bname, grp in box_groups_66.items():
+    for bname, grp in sorted(box_groups_66.items(), key=lambda kv: _cd_box_sort_key(kv[0])):
         tramo_66.append((f"{bname} a inversor {inv_idx}", grp, bname))
 
     r_cursor = 1
@@ -2020,81 +2142,89 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     )
 
     _add_heading(doc, f"5.2 Inversor eléctrico ({data.inverter_qty} piezas)", 2, bookmark_name="_Toc_5_2")
-    if len(data.inverter_models_list) > 1:
-        for idx_im, im_info in enumerate(data.inverter_models_list, start=1):
-            _add_body(doc, f"Inversor tipo {idx_im}:", bold=True, space_after=2)
-            for lbl_im, val_im in [
-                ("Marca: ", im_info.get("brand", data.inverter_brand)),
-                ("Modelo: ", im_info.get("model", data.inverter_model)),
-                ("Potencia nominal de salida: ", f"{im_info.get('power_kw', data.inverter_power_kw):.0f} kW"),
-                ("Tensión nominal CA: ", f"{im_info.get('ac_voltage', data.inverter_ac_voltage):.0f} V"),
-            ]:
-                p_im = doc.add_paragraph()
-                p_im.paragraph_format.left_indent = Cm(0.5)
-                p_im.paragraph_format.space_after = Pt(1)
-                _apply_font(p_im.add_run(lbl_im), 10.0, bold=True)
-                _apply_font(p_im.add_run(val_im), 10.0)
-    in_per_inv = data.inverter_max_ac_current
-    if data.inverter_power_kw > 0 and data.inverter_ac_voltage > 0:
-        i_th = (data.inverter_power_kw * 1000.0) / (math.sqrt(3.0) * data.inverter_ac_voltage)
-        if in_per_inv <= 0 or (data.inverter_qty >= 2 and in_per_inv > i_th * 1.45):
-            in_per_inv = round(i_th, 1)
-
-    for lbl, val in [
-        ("Marca: ", data.inverter_brand),
-        ("Modelo: ", data.inverter_model),
-        ("Garantía: ", f"{data.inverter_warranty_yrs} años"),
-    ]:
-        p_i = doc.add_paragraph()
-        p_i.paragraph_format.left_indent = Cm(0.5)
-        p_i.paragraph_format.space_after = Pt(1)
-        _apply_font(p_i.add_run(lbl), 10.0, bold=True)
-        _apply_font(p_i.add_run(val), 10.0, bold=False)
-
-    _add_body(doc, "Datos mecánicos:", bold=True, space_after=2)
-    for item in [
-        "Protección para el medio ambiente: Tipo 4X / IP66",
-        "Enfriamiento: Ventilador redundante inteligente",
-        "Dimensiones (W/H/D): [Dimensiones mm]",
-        "Peso: [Peso kg]",
-    ]:
-        p_b = doc.add_paragraph()
-        p_b.paragraph_format.left_indent = Cm(0.8)
-        p_b.paragraph_format.space_after = Pt(1)
-        _apply_font(p_b.add_run(f"•  {item}"), 10.0)
-
-    _add_body(doc, "Datos eléctricos:", bold=True, space_after=2)
-    for item in [
-        f"Número de MPPT independientes: {data.inverter_mppt_count}",
-        f"Número de entrada por cada MPPT: {data.inverter_inputs_per_mppt}",
-        f"Rango de tensión nominal de entrada por MPPT: {data.inverter_mppt_range}",
-        f"Intensidad de corriente máxima de entrada por MPPT (Idc máx): {data.inverter_imax_mppt:.0f} A",
-        f"Perfil de red para conexión en corriente alterna: 3 / (N)-PE, {data.inverter_ac_voltage:.0f} V",
-        f"Tensión nominal del perfil de red para conexión en corriente alterna: {data.inverter_ac_voltage:.0f} V",
-        "Frecuencia nominal del perfil de red para conexión en corriente alterna (fr): 60 Hz",
-        f"Corriente Máxima nominal de salida de red: {in_per_inv:.1f} A",
-        f"Potencia real nominal de salida en corriente alterna (Pacr @cosφ=1): {data.inverter_power_kw:.0f} kW",
-        f"Potencia aparente máxima de salida en corriente alterna (S máx): {data.inverter_power_kva:.0f} kVA",
-    ]:
-        p_b = doc.add_paragraph()
-        p_b.paragraph_format.left_indent = Cm(0.8)
-        p_b.paragraph_format.space_after = Pt(1)
-        _apply_font(p_b.add_run(f"•  {item}"), 10.0)
-
-    p_cert = doc.add_paragraph()
-    p_cert.paragraph_format.space_before = Pt(4)
-    p_cert.paragraph_format.space_after = Pt(6)
-    _apply_font(p_cert.add_run("Certificaciones: "), 10.0, bold=True)
-    _apply_font(p_cert.add_run("UL 1741, UL 1699B, UL 1998, IEEE 1547, FCC, UL 1741SA."), 10.0)
-
-    p_fig_i = doc.add_paragraph()
-    p_fig_i.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p_fig_i.paragraph_format.space_before = Pt(14)
-    p_fig_i.paragraph_format.space_after = Pt(10)
-    _apply_font(
-        p_fig_i.add_run(f"[Insertar imagen del inversor]\n\nFigura 4 Inversor Marca: {data.inverter_brand} Modelo: {data.inverter_model}"),
-        9.0,
+    inv_specs_to_render: List[Dict[str, Any]] = (
+        data.inverter_models_list
+        if len(data.inverter_models_list) > 1
+        else [{
+            "qty": data.inverter_qty,
+            "brand": data.inverter_brand,
+            "model": data.inverter_model,
+            "power_kw": data.inverter_power_kw,
+            "ac_voltage": data.inverter_ac_voltage,
+            "max_ac_current": data.inverter_max_ac_current,
+        }]
     )
+    for idx_im, im_info in enumerate(inv_specs_to_render, start=1):
+        im_brand = im_info.get("brand", data.inverter_brand)
+        im_model = im_info.get("model", data.inverter_model)
+        im_kw = float(im_info.get("power_kw", data.inverter_power_kw) or data.inverter_power_kw)
+        im_vac = float(im_info.get("ac_voltage", data.inverter_ac_voltage) or data.inverter_ac_voltage)
+        im_qty = int(im_info.get("qty", 1) or 1)
+        im_imax_ac = float(im_info.get("max_ac_current", data.inverter_max_ac_current) or 0.0)
+        if im_kw > 0 and im_vac > 0:
+            i_th = (im_kw * 1000.0) / (math.sqrt(3.0) * im_vac)
+            if im_imax_ac <= 0 or (im_qty >= 2 and im_imax_ac > i_th * 1.45):
+                im_imax_ac = round(i_th, 1)
+
+        if len(inv_specs_to_render) > 1:
+            _add_body(doc, f"Inversor tipo {idx_im} ({im_qty} {'pieza' if im_qty == 1 else 'piezas'}):", bold=True, space_after=2)
+
+        for lbl, val in [
+            ("Marca: ", im_brand),
+            ("Modelo: ", im_model),
+            ("Garantía: ", f"{data.inverter_warranty_yrs} años"),
+        ]:
+            p_i = doc.add_paragraph()
+            p_i.paragraph_format.left_indent = Cm(0.5)
+            p_i.paragraph_format.space_after = Pt(1)
+            _apply_font(p_i.add_run(lbl), 10.0, bold=True)
+            _apply_font(p_i.add_run(val), 10.0, bold=False)
+
+        _add_body(doc, "Datos mecánicos:", bold=True, space_after=2)
+        for item in [
+            "Protección para el medio ambiente: Tipo 4X / IP66",
+            "Enfriamiento: Ventilador redundante inteligente",
+            "Dimensiones (W/H/D): [Dimensiones mm]",
+            "Peso: [Peso kg]",
+        ]:
+            p_b = doc.add_paragraph()
+            p_b.paragraph_format.left_indent = Cm(0.8)
+            p_b.paragraph_format.space_after = Pt(1)
+            _apply_font(p_b.add_run(f"•  {item}"), 10.0)
+
+        _add_body(doc, "Datos eléctricos:", bold=True, space_after=2)
+        for item in [
+            f"Número de MPPT independientes: {data.inverter_mppt_count}",
+            f"Número de entrada por cada MPPT: {data.inverter_inputs_per_mppt}",
+            f"Rango de tensión nominal de entrada por MPPT: {data.inverter_mppt_range}",
+            f"Intensidad de corriente máxima de entrada por MPPT (Idc máx): {data.inverter_imax_mppt:.0f} A",
+            f"Perfil de red para conexión en corriente alterna: 3 / (N)-PE, {im_vac:.0f} V",
+            f"Tensión nominal del perfil de red para conexión en corriente alterna: {im_vac:.0f} V",
+            "Frecuencia nominal del perfil de red para conexión en corriente alterna (fr): 60 Hz",
+            f"Corriente Máxima nominal de salida de red: {im_imax_ac:.1f} A",
+            f"Potencia real nominal de salida en corriente alterna (Pacr @cosφ=1): {im_kw:.0f} kW",
+            f"Potencia aparente máxima de salida en corriente alterna (S máx): {im_kw:.0f} kVA",
+        ]:
+            p_b = doc.add_paragraph()
+            p_b.paragraph_format.left_indent = Cm(0.8)
+            p_b.paragraph_format.space_after = Pt(1)
+            _apply_font(p_b.add_run(f"•  {item}"), 10.0)
+
+        p_cert = doc.add_paragraph()
+        p_cert.paragraph_format.space_before = Pt(4)
+        p_cert.paragraph_format.space_after = Pt(6)
+        _apply_font(p_cert.add_run("Certificaciones: "), 10.0, bold=True)
+        _apply_font(p_cert.add_run("UL 1741, UL 1699B, UL 1998, IEEE 1547, FCC, UL 1741SA."), 10.0)
+
+        fig_label = f"Figura 4{chr(96 + idx_im)}" if len(inv_specs_to_render) > 1 else "Figura 4"
+        p_fig_i = doc.add_paragraph()
+        p_fig_i.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p_fig_i.paragraph_format.space_before = Pt(14)
+        p_fig_i.paragraph_format.space_after = Pt(10)
+        _apply_font(
+            p_fig_i.add_run(f"[Insertar imagen del inversor]\n\n{fig_label} Inversor Marca: {im_brand} Modelo: {im_model}"),
+            9.0,
+        )
 
     _add_heading(doc, "5.3 Características de diseño", 2, bookmark_name="_Toc_5_3")
     _add_body(
@@ -2371,7 +2501,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             cd_boxes.append(box_name)
     if not cd_boxes:
         cd_boxes = [f"Gabinete CD{i}" for i in sorted(inv_groups.keys())] or ["Gabinete CD1"]
-    for idx_box, box_name in enumerate(cd_boxes, start=1):
+    for idx_box, box_name in enumerate(sorted(cd_boxes, key=_cd_box_sort_key), start=1):
         vmax_spd = "1000 V" if idx_box == 1 else "1100 V"
         p_spd = doc.add_paragraph()
         p_spd.paragraph_format.left_indent = Cm(0.8)
