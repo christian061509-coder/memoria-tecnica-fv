@@ -137,6 +137,7 @@ class ACSegmentInfo:
     iia_a: float = 0.0
     egc_material: str = "Cu"
     egc_gauge: str = "6 AWG"
+    breaker_a: int = 0
 
 
 @dataclass
@@ -238,6 +239,7 @@ class PVProjectData:
     ac_segments: List[ACSegmentInfo] = field(default_factory=list)
     sld_ac_egc_map: Dict[int, Tuple[str, str]] = field(default_factory=dict)
     sld_ac_egc_default: Optional[Tuple[str, str]] = None
+    sld_ac_egc_list: List[Tuple[str, str]] = field(default_factory=list)
     ac_temp_adder_c: float = 22.0
     ac_testimada_c: Optional[float] = None
     ac_ft: Optional[float] = None
@@ -556,10 +558,22 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
             tab_cells = [c.strip() for c in raw_prefix.split("\t") if c.strip()]
             if tab_cells and not re.fullmatch(r"[\d\.,]+", tab_cells[0]):
                 sec_lbl = tab_cells[0]
-            for tc in reversed(tab_cells[1:]):
-                if re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?", tc):
-                    in_row_v = _to_float(tc)
+            _fh_idx = None
+            for _ti, _tc in enumerate(tab_cells[1:], 1):
+                if re.fullmatch(r"\dF\s*-\s*\dH", _tc, re.I):
+                    _fh_idx = _ti
                     break
+            if _fh_idx is not None:
+                for _tc in tab_cells[_fh_idx + 1:]:
+                    if re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?", _tc):
+                        in_row_v = _to_float(_tc)
+                        break
+            if in_row_v <= 0:
+                _num_tcs = [_to_float(_tc) for _tc in tab_cells[1:] if re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:[\.,]\d+)?", _tc)]
+                if len(_num_tcs) >= 2 and 15.0 <= _num_tcs[-1] <= 60.0:
+                    in_row_v = _num_tcs[-2]
+                elif _num_tcs:
+                    in_row_v = _num_tcs[-1]
             for tc in tab_cells[1:]:
                 if re.fullmatch(r"(120|127|208|220|240|277|440|480)", tc):
                     volt_row_v = float(tc)
@@ -637,12 +651,20 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
         if dedup_k in seen_ac_keys:
             continue
         seen_ac_keys.add(dedup_k)
+        brk_row_v = 0
+        _std_brks = {15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500, 600, 700, 800, 1000, 1200, 1250, 1600, 2000, 2500, 3000, 4000}
+        _brk_search_str = tail_ac[m_iia_tail.end():] if (iia_v > 0 and m_iia_tail) else tail_ac
+        for _bm in re.finditer(r"(?<![\d\.,])(\d{1,3}(?:,\d{3})+|\d+)(?![\d\.,])\s*(?:A\b)?", _brk_search_str):
+            _bv = int(round(_to_float(_bm.group(1))))
+            if _bv in _std_brks and (iia_v <= 0 or _bv >= iia_v * 0.98):
+                brk_row_v = _bv
+                break
         data.ac_segments.append(
             ACSegmentInfo(
                 section_name=sec_lbl, in_a=in_est, voltage_v=volt_row_v, ft=ft_v, fa=fa_v, ic_a=ic_v,
                 cables_per_phase=cables_v, material=mat_v, gauge=g_used, length_m=len_v,
                 xl=xl_v, r=r_v, z=z_v, vdrop_v=e_v, vdrop_pct=pct_v,
-                iia_a=iia_v, egc_material=egc_mat, egc_gauge=egc_g,
+                iia_a=iia_v, egc_material=egc_mat, egc_gauge=egc_g, breaker_a=brk_row_v,
             )
         )
 
@@ -912,9 +934,11 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
                 sp_invs.append((p, x, y, int(m_iv.group(1))))
             for m_tf in re.finditer(r"\bTF\s*(\d+)\b", t, re.I):
                 sp_tfs.append((p, x, y, int(m_tf.group(1))))
-            if m_egc := re.search(r"(?:\(\s*\d*x?TF\s*\)|\bTF\b|Desnudo)[^\n]{0,25}?(Cu|Al)\s*[-:]?\s*(\d+(?:/0)?)\s*AWG", t, re.I):
+            if m_egc := re.search(r"(?:\(\s*\d*x?TF\s*\)|\bTF\b|Desnudo|Tierra|GND)[^\n]{0,30}?(Cu|Al)\s*[-:]?\s*(\d+(?:/0)?)(?:\s*(?:AWG|MCM|kcmil))?", t, re.I):
                 if not re.search(r"TF\d+", t, re.I):
-                    sp_ac_egc.append((p, x, y, m_egc.group(1).capitalize(), f"{m_egc.group(2)} AWG"))
+                    _eg_raw = m_egc.group(2).strip()
+                    _eg_fmt = f"{_eg_raw} MCM" if (_eg_raw.isdigit() and int(_eg_raw) >= 250) else f"{_eg_raw} AWG"
+                    sp_ac_egc.append((p, x, y, m_egc.group(1).capitalize(), _eg_fmt))
             elif m_leg := re.search(r"Cable\s+de\s+(aluminio|cobre)[^\n]{0,60}?Calibre\s*[:\-]?\s*(\d+(?:/0)?)\s*AWG", t, re.I):
                 leg_mat = "Al" if "alum" in m_leg.group(1).lower() else "Cu"
                 if data.sld_ac_egc_default is None:
@@ -1020,6 +1044,8 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
             l2 = pairs_sorted[1][1] if len(pairs_sorted) > 1 else 0.0
             sld_ac_len_map[inv_n] = (l1, l2)
         for p, xe, ye, emat, eg in sp_ac_egc:
+            if (emat, eg) not in data.sld_ac_egc_list:
+                data.sld_ac_egc_list.append((emat, eg))
             invs_on_p = [iv for iv in sp_invs if iv[0] == p and (iv[2] - 7000.0) < ye < iv[2]]
             if invs_on_p:
                 nearest_iv = min(invs_on_p, key=lambda iv: abs(xe - iv[1]))
@@ -1277,10 +1303,59 @@ def _set_cell_padding(cell, top=80, bottom=80, left=120, right=120) -> None:
     tc_pr.append(tc_mar)
 
 
+def _apply_table_col_widths(table, col_widths_in: List[float]) -> None:
+    """Enforces fixed layout and exact proportional column widths (in inches) for Word & LibreOffice."""
+    table.autofit = False
+    tblPr = table._tbl.tblPr
+    for old_l in tblPr.findall(qn("w:tblLayout")):
+        tblPr.remove(old_l)
+    layout = OxmlElement("w:tblLayout")
+    layout.set(qn("w:type"), "fixed")
+    tblPr.append(layout)
+    total_dxa = int(round(sum(col_widths_in) * 1440))
+    for old_w in tblPr.findall(qn("w:tblW")):
+        tblPr.remove(old_w)
+    tblW = OxmlElement("w:tblW")
+    tblW.set(qn("w:w"), str(total_dxa))
+    tblW.set(qn("w:type"), "dxa")
+    tblPr.append(tblW)
+    for ci, w_in in enumerate(col_widths_in):
+        if ci < len(table.columns):
+            table.columns[ci].width = Inches(w_in)
+    for row in table.rows:
+        for ci, w_in in enumerate(col_widths_in):
+            if ci < len(row.cells):
+                row.cells[ci].width = Inches(w_in)
+
+
+def _guess_proportional_widths(headers: List[str]) -> List[float]:
+    n = len(headers)
+    h_join = " ".join(h.lower() for h in headers)
+    if n == 2:
+        return [2.40, 4.10]
+    if n == 3:
+        if "puesta a tierra" in h_join or "iia" in h_join:
+            return [2.60, 1.15, 2.75]
+        return [2.20, 2.15, 2.15]
+    if n == 4:
+        return [2.30, 1.40, 1.40, 1.40]
+    if n == 5:
+        if "protecci" in h_join or "iia" in h_join:
+            return [2.55, 0.90, 0.65, 1.05, 1.35]
+        return [2.10, 1.10, 1.10, 1.10, 1.10]
+    if n == 8 and "calibre" in h_join:
+        return [1.95, 0.65, 0.48, 0.48, 0.68, 0.76, 0.68, 0.82]
+    if n == 9 and ("xl" in h_join or "%e" in h_join):
+        return [1.85, 0.60, 0.50, 0.62, 0.62, 0.62, 0.56, 0.56, 0.57]
+    w = round(6.50 / max(1, n), 2)
+    return [w] * n
+
+
 def _add_table(doc: Document, headers: List[str], rows: List[List[str]], caption: Optional[str] = None) -> None:
     table = doc.add_table(rows=1 + len(rows), cols=len(headers))
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _apply_table_col_widths(table, _guess_proportional_widths(headers))
 
     hdr_cells = table.rows[0].cells
     for idx, label in enumerate(headers):
@@ -1320,10 +1395,8 @@ def _add_inverter_string_table(doc: Document, inv_idx: int, st_list: List[String
     table = doc.add_table(rows=total_rows, cols=6)
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    table.autofit = False
-    _col_widths = [Inches(0.38), Inches(1.22), Inches(1.22), Inches(1.22), Inches(1.22), Inches(1.22)]
-    for _ci, _cw in enumerate(_col_widths):
-        table.columns[_ci].width = _cw
+    _col_widths = [Inches(0.38), Inches(1.30), Inches(0.85), Inches(1.30), Inches(1.33), Inches(1.34)]
+    _apply_table_col_widths(table, [0.38, 1.30, 0.85, 1.30, 1.33, 1.34])
 
     # Header row (merge col 0 vertically with data rows)
     for c_idx, label in enumerate(headers):
@@ -1415,10 +1488,8 @@ def _add_inverter_dc_protection_table(
     table = doc.add_table(rows=1 + len(st_list), cols=6)
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    table.autofit = False
-    _p_col_widths = [Inches(0.38), Inches(1.22), Inches(1.22), Inches(1.22), Inches(1.22), Inches(1.22)]
-    for _ci, _cw in enumerate(_p_col_widths):
-        table.columns[_ci].width = _cw
+    _p_col_widths = [Inches(0.38), Inches(1.30), Inches(1.20), Inches(0.85), Inches(1.25), Inches(1.52)]
+    _apply_table_col_widths(table, [0.38, 1.30, 1.20, 0.85, 1.25, 1.52])
 
     for c_idx, label in enumerate(headers):
         cell = table.rows[0].cells[c_idx]
@@ -1713,6 +1784,10 @@ def _add_inverter_dc_conductor_table(
     table = doc.add_table(rows=total_rows, cols=9)
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    if "Calibre" in headers[-1]:
+        _apply_table_col_widths(table, [1.40, 0.74, 0.62, 0.45, 0.64, 0.48, 0.48, 0.66, 1.03])
+    else:
+        _apply_table_col_widths(table, [1.40, 0.74, 0.64, 0.76, 0.72, 0.56, 0.56, 0.56, 0.56])
 
     for c_idx, label in enumerate(headers):
         cell = table.rows[0].cells[c_idx]
@@ -1777,6 +1852,10 @@ def _add_inverter_dc_vdrop_table(
     table = doc.add_table(rows=total_rows, cols=9)
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    if "Calibre" in headers[-1]:
+        _apply_table_col_widths(table, [1.40, 0.74, 0.62, 0.45, 0.64, 0.48, 0.48, 0.66, 1.03])
+    else:
+        _apply_table_col_widths(table, [1.40, 0.74, 0.64, 0.76, 0.72, 0.56, 0.56, 0.56, 0.56])
 
     for c_idx, label in enumerate(headers):
         cell = table.rows[0].cells[c_idx]
@@ -1860,6 +1939,7 @@ def _add_inverter_dc_egc_table(
     table = doc.add_table(rows=total_rows, cols=6)
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _apply_table_col_widths(table, [1.55, 0.85, 1.00, 1.05, 0.95, 1.10])
 
     for c_idx, label in enumerate(headers):
         cell = table.rows[0].cells[c_idx]
@@ -2867,6 +2947,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
                 iia_a=seg.iia_a if seg.iia_a > 0 else round(in_sample * 1.25, 2),
                 egc_material=(seg.egc_material if seg.egc_gauge else (data.sld_ac_egc_default[0] if data.sld_ac_egc_default else seg.egc_material)),
                 egc_gauge=(seg.egc_gauge if seg.egc_gauge else (data.sld_ac_egc_default[1] if data.sld_ac_egc_default else "")),
+                breaker_a=seg.breaker_a,
             )
             ac_segs.append(seg_copy)
     else:
@@ -3083,7 +3164,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             continue
         seen_prot.add(pk)
         iia_s = seg.iia_a if seg.iia_a > 0 else round(seg.in_a * 1.25, 2)
-        brk_s = _select_commercial_breaker(iia_s)
+        brk_s = seg.breaker_a if getattr(seg, 'breaker_a', 0) > 0 else _select_commercial_breaker(iia_s)
         prot_rows.append([seg.section_name, f"{seg.in_a:.2f}", "1.25", f"{iia_s:.2f}", f"{brk_s} A"])
     _add_table(
         doc,
@@ -3126,7 +3207,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
             continue
         seen_egc.add(ek)
         iia_s = seg.iia_a if seg.iia_a > 0 else round(seg.in_a * 1.25, 2)
-        brk_s = _select_commercial_breaker(iia_s)
+        brk_s = seg.breaker_a if getattr(seg, 'breaker_a', 0) > 0 else _select_commercial_breaker(iia_s)
         egc_s = seg.egc_gauge if seg.egc_gauge else _select_egc_nom_250_122(brk_s, seg.egc_material)
         egc_rows.append([seg.section_name, f"{iia_s:.2f}", f"{seg.egc_material} {egc_s}"])
     _add_table(
@@ -3180,7 +3261,7 @@ def launch_gui() -> None:
     from tkinter import filedialog, messagebox
 
     root = tk.Tk()
-    root.title("PV Technical Report Generator v23 (NOM-001-SEDE-2012)")
+    root.title("PV Technical Report Generator v24 (NOM-001-SEDE-2012)")
     root.geometry("560x360")
     root.resizable(False, False)
 
