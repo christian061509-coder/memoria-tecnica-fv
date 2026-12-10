@@ -25,7 +25,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from docx import Document
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
@@ -200,6 +200,7 @@ class PVProjectData:
     module_warranty_yrs: int = 15
 
     inverter_qty: int = 0
+    inverter_models_list: List[Dict[str, Any]] = field(default_factory=list)
     inverter_brand: str = "[Marca del inversor]"
     inverter_model: str = "[Modelo del inversor]"
     inverter_power_kw: float = 0.0
@@ -317,6 +318,18 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
         cand = m.group(1).strip()
         if len(cand) >= 6:
             data.site_address = cand
+
+    if m := re.search(
+        r"Coordenadas(?:\s*geogr[aá]ficas)?\s*[:\-]?\s*(-?\d{1,2}[\.,]\d{3,})[\s,;]+(-?\d{2,3}[\.,]\d{3,})",
+        raw_text,
+        re.I,
+    ):
+        data.coordinates = f"{m.group(1).replace(',', '.')}, {m.group(2).replace(',', '.')}"
+    else:
+        lat_m = re.search(r"Latitud\s*[:\-]?\s*(-?\d{1,2}[\.,]\d{3,})", raw_text, re.I)
+        lon_m = re.search(r"Longitud\s*[:\-]?\s*(-?\d{2,3}[\.,]\d{3,})", raw_text, re.I)
+        if lat_m and lon_m:
+            data.coordinates = f"{lat_m.group(1).replace(',', '.')}, {lon_m.group(1).replace(',', '.')}"
 
     if m := re.search(
         r"(?:Temperatura\s*(?:ambiente)?\s*m[ií]nima|Temp\.?\s*m[ií]n\.?|T\s*m[ií]n)[^\n\d\-]{0,20}(-?\d+(?:[\.,]\d+)?)\s*°?\s*C?",
@@ -480,9 +493,19 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
                     gauge, length_m = dc_candidates[idx]
                     _apply_dc_length(st, gauge, length_m, data)
 
+    # Ensure every string has a non-zero length if at least one string was parsed
+    if data.strings:
+        valid_lens = [s.len_array_to_box_m for s in data.strings if s.len_array_to_box_m > 0]
+        if valid_lens:
+            fallback_len = valid_lens[0]
+            for s in data.strings:
+                if s.len_array_to_box_m <= 0:
+                    _apply_dc_length(s, s.dc_wire_gauge, fallback_len, data)
+
     # --- Parse AC calculation rows from Excel/PDF if present ---
     ac_pat = re.compile(
-        r"(?:(Inversor\s+\d+\s+a\s+[^\t\n]+?|Gabinete\s+CA\d+\s+a\s+[^\t\n]+?)\s+)?"
+        r"(?:(Inversor\s+\d+\s+a\s+(?:Gabinete\s+)?CA\d+|Gabinete\s+CA\d+\s+a\s+(?:Tablero(?:\s+Existente|\s+Principal|\s+General)?|Gabinete\s+CA\d+))"
+        r"(?:\s+0[\.,]\d+\s+\d+(?:[\.,]\d+)?\s+\d+(?:[\.,]\d+)?\s+\dF-\dH\s+(\d+(?:[\.,]\d+)?))?[^\n]{0,30}?)?"
         r"(?:Si|No)\s+\d+(?:[\.,]\d+)?\s+(\d+(?:[\.,]\d+)?)\s+(\d+(?:[\.,]\d+)?)\s+(0[\.,]\d+)\s+\d+\s+"
         r"(1(?:[\.,]0+)?|0[\.,]\d+)\s+(\d+)\s+"
         r"(\d+(?:[\.,]\d+)?)\s+(Cu|Al)\s+(?:75|90)\s+(\S+)\s+(\S+)\s+\d+\s+(\d+(?:[\.,]\d+)?)\s+"
@@ -492,25 +515,27 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
     )
     for m_ac in ac_pat.finditer(norm_text):
         sec_lbl = (m_ac.group(1) or "").strip()
-        adder_v = _to_float(m_ac.group(2))
-        test_v = _to_float(m_ac.group(3))
-        ft_v = _to_float(m_ac.group(4))
-        fa_v = _to_float(m_ac.group(5))
-        cables_v = int(_to_float(m_ac.group(6)) or 1)
-        ic_v = _to_float(m_ac.group(7))
-        mat_v = m_ac.group(8).strip()
-        g_used = m_ac.group(10).strip()
+        sec_lbl = re.sub(r"\s+\d+(?:[\.,]\d+)?\s+\d{3}\b.*$", "", sec_lbl).strip()
+        in_row_v = _to_float(m_ac.group(2)) if m_ac.group(2) else 0.0
+        adder_v = _to_float(m_ac.group(3))
+        test_v = _to_float(m_ac.group(4))
+        ft_v = _to_float(m_ac.group(5))
+        fa_v = _to_float(m_ac.group(6))
+        cables_v = int(_to_float(m_ac.group(7)) or 1)
+        ic_v = _to_float(m_ac.group(8))
+        mat_v = m_ac.group(9).strip()
+        g_used = m_ac.group(11).strip()
         if "AWG" not in g_used.upper() and "KCMIL" not in g_used.upper():
             g_used = f"{g_used} AWG"
-        len_v = _to_float(m_ac.group(11))
-        xl_v = _to_float(m_ac.group(12))
-        r_v = _to_float(m_ac.group(13))
-        z_v = _to_float(m_ac.group(14))
-        e_v = _to_float(m_ac.group(15))
-        pct_v = _to_float(m_ac.group(16))
-        iia_v = _to_float(m_ac.group(17)) if m_ac.group(17) else 0.0
-        egc_mat = (m_ac.group(18) or mat_v).strip()
-        egc_g = (m_ac.group(19) or "6").strip()
+        len_v = _to_float(m_ac.group(12))
+        xl_v = _to_float(m_ac.group(13))
+        r_v = _to_float(m_ac.group(14))
+        z_v = _to_float(m_ac.group(15))
+        e_v = _to_float(m_ac.group(16))
+        pct_v = _to_float(m_ac.group(17))
+        iia_v = _to_float(m_ac.group(18)) if m_ac.group(18) else 0.0
+        egc_mat = (m_ac.group(19) or mat_v).strip()
+        egc_g = (m_ac.group(20) or "6").strip()
         if "AWG" not in egc_g.upper():
             egc_g = f"{egc_g} AWG"
 
@@ -522,7 +547,7 @@ def _parse_calculation_text(raw_text: str, data: PVProjectData) -> None:
         if not sec_lbl:
             idx_ac = len(data.ac_segments) + 1
             sec_lbl = f"Inversor {idx_ac} a Gabinete CA{idx_ac}" if mat_v.lower() == "cu" else f"Gabinete CA{idx_ac} a Tablero Existente"
-        in_est = round(ic_v * ft_v * fa_v, 2) if ic_v > 0 else 0.0
+        in_est = round(in_row_v, 2) if in_row_v > 0 else (round(ic_v * ft_v * fa_v, 2) if ic_v > 0 else 0.0)
         data.ac_segments.append(
             ACSegmentInfo(
                 section_name=sec_lbl, in_a=in_est, ft=ft_v, fa=fa_v, ic_a=ic_v,
@@ -579,8 +604,13 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
             data.project_name = candidate
     if m := re.search(r"(\d{2,4}-[A-Z0-9\-]+)", text):
         data.project_code = m.group(1).strip()
-    if m := re.search(r"Coordenadas(?:\s*geogr[aá]ficas)?:\s*([-\d\.]+,\s*[-\d\.]+)", text, re.I):
-        data.coordinates = m.group(1).strip()
+    if m := re.search(r"Coordenadas(?:\s*geogr[aá]ficas)?\s*[:\-]?\s*(-?\d{1,2}[\.,]\d{3,})[\s,;]+(-?\d{2,3}[\.,]\d{3,})", text, re.I):
+        data.coordinates = f"{m.group(1).replace(',', '.')}, {m.group(2).replace(',', '.')}"
+    else:
+        lat_m = re.search(r"Latitud\s*[:\-]?\s*(-?\d{1,2}[\.,]\d{3,})", text, re.I)
+        lon_m = re.search(r"Longitud\s*[:\-]?\s*(-?\d{2,3}[\.,]\d{3,})", text, re.I)
+        if lat_m and lon_m:
+            data.coordinates = f"{lat_m.group(1).replace(',', '.')}, {lon_m.group(1).replace(',', '.')}"
     if m := re.search(r"(?:Direcci[oó]n\s*[:\-]?\s*)?((?:Calle|Av\.|Avenida|Blvd\.|Boulevard|Carretera|Calz\.|Prolongaci[oó]n)\s+[^\n]+)", text, re.I):
         data.site_address = m.group(1).strip()
 
@@ -609,17 +639,35 @@ def parse_single_line_pdf(pdf_path: str, data: PVProjectData) -> None:
 
     if m := re.search(r"N[uú]mero de inversores instalados\s*[:\-]?\s*(\d+)\s*inversores?", text, re.I):
         data.inverter_qty = int(m.group(1))
-    if m := re.search(r"Marca de inversor\s*[:\-]?\s*([^\n]+)", text, re.I):
-        data.inverter_brand = m.group(1).strip()
-    if m := re.search(r"Modelo de inversor\s*[:\-]?\s*([^\n]+)", text, re.I):
-        data.inverter_model = m.group(1).strip()
-    if m := re.search(r"Potencia nominal de inversor\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*k[WV]A?", text, re.I):
-        data.inverter_power_kw = float(m.group(1))
-        data.inverter_power_kva = float(m.group(1))
-    if m := re.search(r"Voltaje de operaci[oó]n\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*Vca", text, re.I):
-        data.inverter_ac_voltage = float(m.group(1))
-    if m := re.search(r"Corriente m[aá]xima de s[aá]lida\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*Aca", text, re.I):
-        data.inverter_max_ac_current = float(m.group(1))
+    brands_inv = [x.strip() for x in re.findall(r"Marca de inversor\s*[:\-]?\s*([^\n]+)", text, re.I) if x.strip()]
+    models_inv = [x.strip() for x in re.findall(r"Modelo de inversor\s*[:\-]?\s*([^\n]+)", text, re.I) if x.strip()]
+    pows_inv = [float(x) for x in re.findall(r"Potencia nominal de inversor\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*k[WV]A?", text, re.I)]
+    volts_inv = [float(x) for x in re.findall(r"Voltaje de operaci[oó]n\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*Vca", text, re.I)]
+    currs_inv = [float(x) for x in re.findall(r"Corriente m[aá]xima de s[aá]lida\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*Aca", text, re.I)]
+    if brands_inv:
+        data.inverter_brand = brands_inv[0]
+    if models_inv:
+        data.inverter_model = models_inv[0]
+    if pows_inv:
+        data.inverter_power_kw = pows_inv[0]
+        data.inverter_power_kva = pows_inv[0]
+    if volts_inv:
+        data.inverter_ac_voltage = volts_inv[0]
+    if currs_inv:
+        data.inverter_max_ac_current = currs_inv[0]
+    if len(models_inv) > 1:
+        seen_m = set()
+        for idx_m, mod_m in enumerate(models_inv):
+            if mod_m in seen_m:
+                continue
+            seen_m.add(mod_m)
+            data.inverter_models_list.append({
+                "brand": brands_inv[idx_m] if idx_m < len(brands_inv) else data.inverter_brand,
+                "model": mod_m,
+                "power_kw": pows_inv[idx_m] if idx_m < len(pows_inv) else data.inverter_power_kw,
+                "ac_voltage": volts_inv[idx_m] if idx_m < len(volts_inv) else data.inverter_ac_voltage,
+                "max_ac_current": currs_inv[idx_m] if idx_m < len(currs_inv) else data.inverter_max_ac_current,
+            })
 
     # DC protection specs
     if m := re.search(r"I1-2P\(F\)-(\d+A).*?\s+(\d+\s*A)\s+\d+\s*kA\s+\d+\s*Vcd\s+([A-Za-z0-9]+)\s+([A-Za-z0-9\-]+)", text):
@@ -1851,6 +1899,20 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
     )
 
     _add_heading(doc, f"5.2 Inversor eléctrico ({data.inverter_qty} piezas)", 2, bookmark_name="_Toc_5_2")
+    if len(data.inverter_models_list) > 1:
+        for idx_im, im_info in enumerate(data.inverter_models_list, start=1):
+            _add_body(doc, f"Inversor tipo {idx_im}:", bold=True, space_after=2)
+            for lbl_im, val_im in [
+                ("Marca: ", im_info.get("brand", data.inverter_brand)),
+                ("Modelo: ", im_info.get("model", data.inverter_model)),
+                ("Potencia nominal de salida: ", f"{im_info.get('power_kw', data.inverter_power_kw):.0f} kW"),
+                ("Tensión nominal CA: ", f"{im_info.get('ac_voltage', data.inverter_ac_voltage):.0f} V"),
+            ]:
+                p_im = doc.add_paragraph()
+                p_im.paragraph_format.left_indent = Cm(0.5)
+                p_im.paragraph_format.space_after = Pt(1)
+                _apply_font(p_im.add_run(lbl_im), 10.0, bold=True)
+                _apply_font(p_im.add_run(val_im), 10.0)
     in_per_inv = data.inverter_max_ac_current
     if data.inverter_power_kw > 0 and data.inverter_ac_voltage > 0:
         i_th = (data.inverter_power_kw * 1000.0) / (math.sqrt(3.0) * data.inverter_ac_voltage)
@@ -2296,7 +2358,7 @@ def build_docx_report(data: PVProjectData, output_path: str) -> str:
         for seg in data.ac_segments:
             seg_copy = ACSegmentInfo(
                 section_name=seg.section_name,
-                in_a=in_sample if in_sample > 0 else seg.in_a,
+                in_a=seg.in_a if seg.in_a > 0 else in_sample,
                 ft=seg.ft if seg.ft > 0 else ft_ac,
                 fa=seg.fa if seg.fa > 0 else fa_ac,
                 ic_a=seg.ic_a if seg.ic_a > 0 else round(in_sample / ((seg.ft or ft_ac) * (seg.fa or fa_ac)), 2),
